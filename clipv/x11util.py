@@ -251,25 +251,36 @@ class X11:
 
     # ------------------------------------------------------------ 模拟按键
     def fake_ctrl_v(self) -> bool:
-        """XTest 注入 Ctrl+V（无需 xdotool）。"""
+        """XTest 注入 Ctrl+V（无需 xdotool）。
+
+        无论正常返回还是异常，都在 finally 中确保释放 Control_L：
+        卡住的修饰键会让后续应用的组合键失灵（如 Ctrl+C 不触发）。
+        """
+        ctrl = self.display.keysym_to_keycode(XK.string_to_keysym("Control_L"))
+        v = self.display.keysym_to_keycode(XK.string_to_keysym("v"))
+        if not ctrl or not v:
+            return False
+        pressed = False
         try:
-            ctrl = self.display.keysym_to_keycode(XK.string_to_keysym("Control_L"))
-            v = self.display.keysym_to_keycode(XK.string_to_keysym("v"))
-            if not ctrl or not v:
-                return False
             xtest.fake_input(self.display, X.KeyPress, ctrl)
+            pressed = True
             self.display.sync()
             time.sleep(0.01)
             xtest.fake_input(self.display, X.KeyPress, v)
             xtest.fake_input(self.display, X.KeyRelease, v)
             self.display.sync()
             time.sleep(0.01)
-            xtest.fake_input(self.display, X.KeyRelease, ctrl)
-            self.display.sync()
             return True
         except xerror.XError as exc:
             log.warning("XTest 注入 Ctrl+V 失败：%s", exc)
             return False
+        finally:
+            if pressed:
+                try:
+                    xtest.fake_input(self.display, X.KeyRelease, ctrl)
+                    self.display.sync()
+                except Exception as exc:
+                    log.warning("释放 Ctrl 键失败：%s", exc)
 
     def close(self) -> None:
         try:
