@@ -78,7 +78,10 @@ clipv                     # 手动呼出面板
 | :--- | :--- | :---: |
 | 呼出/隐藏面板 | `Super+V` | ✅ |
 | 上一条 / 下一条 | `↑` / `↓` | — |
+| 首条 / 末条 | `Home` / `End` | — |
+| 向上 / 向下翻页 | `PageUp` / `PageDown` | — |
 | 确认回贴 | `Enter` | — |
+| 仅复制到剪贴板 | `Ctrl+Enter` | — |
 | 关闭面板 | `Esc` | — |
 | 固定/取消固定 | `Ctrl+P` | ✅ |
 | 删除当前条目 | `Delete` | ✅ |
@@ -108,7 +111,7 @@ clipv                     # 手动呼出面板
 | :--- | :--- | :--- |
 | `hotkey.toggle` | `Super+V` | 呼出热键（建议用图形化设置修改） |
 | `history.max_items` | `100` | 非固定历史条数上限 |
-| `paste.auto_paste` | `false` | 选中后是否自动注入 `Ctrl+V` 粘贴 |
+| `paste.auto_paste` | `true` | 选中后是否自动注入 `Ctrl+V` 粘贴 |
 | `ignore.apps` | 常见密码管理器 | 忽略的应用（WM_CLASS，仅 X11） |
 | `storage.path` | 空（默认） | 历史数据库路径 |
 | `ui.theme` | `auto` | `auto` / `dark` / `light` |

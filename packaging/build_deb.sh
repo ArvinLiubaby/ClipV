@@ -116,6 +116,11 @@ chmod 644 "$ROOT/usr/share/doc/$PKG_NAME/LICENSE"
 {
     echo "$PKG_NAME ($VERSION) unstable; urgency=low"
     echo
+    echo "  * 2.2.0：性能与交互优化——搜索 90ms 防抖 + 行部件复用；列表懒加载"
+    echo "    （SQL 侧全文匹配，仅取回预览）；缩略图后台解码 + LRU 缓存；面板"
+    echo "    隐藏后 malloc_trim 归还空闲堆；新增 Home/End/PageUp/PageDown 导航、"
+    echo "    Ctrl+Enter 仅复制、「已固定」组头；删除按钮悬停不再跳动；预览卡"
+    echo "    跟随深浅主题；细滚动条样式。"
     echo "  * 2.1.2：图片缩略图悬停自动弹出放大预览（最大 480×360，"
     echo "    等比缩放、不放大超过原图；延迟 250ms 弹出，移开即隐藏）。"
     echo "  * 2.1.1：托盘菜单新增「关于 ClipV」（版本 / GitHub 仓库地址 /"
