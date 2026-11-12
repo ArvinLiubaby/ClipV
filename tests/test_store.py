@@ -99,6 +99,33 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(content_hash("abc"), content_hash("abc"))
         self.assertNotEqual(content_hash("abc"), content_hash("abd"))
 
+    def test_list_previews_matches_list_semantics(self):
+        self.store.add("Hello World")
+        self.store.add("你好，世界")
+        self.store.add("/tmp/pic.png", kind="image")
+        for q in ("hello", "HELLO", "世界", "图片", "image", "png", ""):
+            full = [e.id for e in self.store.list(query=q or None)]
+            prev = [e.id for e in self.store.list_previews(q)]
+            self.assertEqual(full, prev, f"query={q!r}")
+
+    def test_list_previews_truncates_but_matches_full(self):
+        text = "a" * 1500 + "needle" + "b" * 500
+        entry, _ = self.store.add(text)
+        previews = self.store.list_previews()
+        self.assertEqual(len(previews[0].content), 800)
+        # 命中位置超出预览截断长度仍能匹配（SQL 侧对全文匹配）
+        hits = self.store.list_previews("needle")
+        self.assertEqual([e.id for e in hits], [entry.id])
+        self.assertEqual(len(hits[0].content), 800)
+        self.assertEqual(self.store.get(entry.id).content, text)
+
+    def test_image_paths(self):
+        self.store.add("text")
+        self.store.add("/tmp/a.png", kind="image")
+        self.store.add("/tmp/b.png", kind="image")
+        self.assertEqual(set(self.store.image_paths()),
+                         {"/tmp/a.png", "/tmp/b.png"})
+
     def test_file_permissions(self):
         mode = os.stat(self.path).st_mode & 0o777
         self.assertEqual(mode, 0o600)  # F-73

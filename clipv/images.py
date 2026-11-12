@@ -146,19 +146,18 @@ def load_pixbuf(path: str, max_edge: int = 0):
 def gc_orphan_images(store) -> int:
     """删除图片目录中不再被任何历史条目引用的 PNG 文件。
 
-    参数 store 为 Store 实例（鸭子类型，仅需 .list()）。
+    参数 store 为 Store 实例（鸭子类型，仅需 .image_paths()）。
     返回删除的文件数。
     """
     directory = images_dir()
     if not os.path.isdir(directory):
         return 0
     referenced = set()
-    for entry in store.list():
-        if entry.kind == IMAGE_KIND:
-            try:
-                referenced.add(os.path.realpath(entry.content))
-            except OSError:
-                pass
+    for path in store.image_paths():
+        try:
+            referenced.add(os.path.realpath(path))
+        except OSError:
+            pass
     removed = 0
     for name in os.listdir(directory):
         if not name.endswith(".png"):

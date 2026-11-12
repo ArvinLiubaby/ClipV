@@ -43,10 +43,13 @@ _PKG_ROOT = str(Path(__file__).resolve().parents[1])
 _HAS_DISPLAY = bool(os.environ.get("DISPLAY"))
 
 
-def _pump() -> None:
-    """抽干 GTK 主循环待处理事件（代替 Qt processEvents）。"""
-    while Gtk.events_pending():
-        Gtk.main_iteration()
+def _pump(seconds: float = 0.2) -> None:
+    """抽干 GTK 主循环待处理事件，并推进时间使防抖定时器到期。"""
+    end = time.time() + seconds
+    while time.time() < end:
+        while Gtk.events_pending():
+            Gtk.main_iteration()
+        time.sleep(0.01)
 
 
 @unittest.skipUnless(_HAS_GTK and _HAS_DISPLAY, "需要 GTK3 与图形会话（DISPLAY）")
@@ -182,6 +185,93 @@ class PanelSmokeTest(unittest.TestCase):
         self.assertEqual(self._row_count(), 1)
         self.assertEqual(self.panel.listbox.get_row_at_index(0).clipv_data.entry.kind,
                          "text")
+
+    def test_ctrl_enter_copy_only(self):
+        self.store.add("copy-only")
+        self._show()
+        self.assertTrue(self._press(Gdk.KEY_Return,
+                                    Gdk.ModifierType.CONTROL_MASK))
+        self.assertEqual(self.got, [("copy-only", False)])
+        self.assertFalse(self.panel.is_visible())
+
+    def test_home_end_navigation(self):
+        for ch in "ABC":
+            self.store.add(ch)
+        self._show()
+        self._press(Gdk.KEY_End)
+        row = self.panel.listbox.get_selected_row()
+        self.assertEqual(row.clipv_data.entry.content, "A")
+        self._press(Gdk.KEY_Home)
+        row = self.panel.listbox.get_selected_row()
+        self.assertEqual(row.clipv_data.entry.content, "C")
+
+    def test_pinned_group_header_and_navigation(self):
+        self.store.add("normal-1")
+        entry, _ = self.store.add("pinned-1")
+        self.store.set_pinned(entry.id, True)
+        self.store.add("normal-2")
+        self._show()
+        rows = self.panel.listbox.get_children()
+        self.assertEqual(len(rows), 4)   # 组头 + 3 条目
+        header = rows[0]
+        self.assertFalse(header.get_selectable())
+        self.assertFalse(header.get_activatable())
+        # 初始选中跳过组头，落在第一个条目
+        sel = self.panel.listbox.get_selected_row()
+        self.assertEqual(sel.clipv_data.entry.content, "pinned-1")
+        # ↑↓ 导航不落在组头上
+        self._press(Gdk.KEY_Down)
+        sel = self.panel.listbox.get_selected_row()
+        self.assertEqual(sel.clipv_data.entry.content, "normal-2")
+        self._press(Gdk.KEY_Up)
+        sel = self.panel.listbox.get_selected_row()
+        self.assertEqual(sel.clipv_data.entry.content, "pinned-1")
+
+    def test_activate_returns_full_content(self):
+        long_text = "x" * 2000 + "TAIL"
+        self.store.add(long_text)
+        self._show()
+        # 列表仅持有截断预览，回贴必须取回全文
+        row = self.panel.listbox.get_row_at_index(0)
+        self.assertLess(len(row.clipv_data.entry.content), len(long_text))
+        self._press(Gdk.KEY_Return)
+        self.assertEqual(self.got, [(long_text, True)])
+
+    def test_transient_focus_out_keeps_panel(self):
+        try:
+            gi.require_version("GdkX11", "3.0")
+            from gi.repository import GdkX11
+            is_x11 = isinstance(Gdk.Display.get_default(), GdkX11.X11Display)
+        except (ImportError, ValueError):
+            is_x11 = False
+        if not is_x11:
+            self.skipTest("焦点断言需要 X11 会话")
+        self.store.add("x")
+        self._show()
+        _pump(0.4)   # 越过显示后的失活宽限期
+        # 测试进程的 present() 可能被 WM 焦点窃取防护拒绝，先强制取得焦点
+        self.panel.get_window().focus(Gdk.CURRENT_TIME)
+        _pump(0.2)
+        self.assertTrue(self.panel.is_active())
+        # 临时 focus-out（键盘 grab 等）：grab 释放后焦点恢复，不应隐藏
+        ev_out = Gdk.Event.new(Gdk.EventType.FOCUS_CHANGE)
+        ev_in = Gdk.Event.new(Gdk.EventType.FOCUS_CHANGE)
+        self.panel.emit("focus-out-event", ev_out)
+        self.panel.emit("focus-in-event", ev_in)
+        _pump()
+        self.assertTrue(self.panel.is_visible())
+        # 真实失焦：其他窗口取得焦点后才隐藏（F-29）
+        other = Gtk.Window()
+        other.show_all()
+        _pump(0.2)
+        other.get_window().focus(Gdk.CURRENT_TIME)
+        _pump(0.3)
+        self.assertFalse(self.panel.is_active())
+        self.panel.emit("focus-out-event",
+                        Gdk.Event.new(Gdk.EventType.FOCUS_CHANGE))
+        _pump()
+        self.assertFalse(self.panel.is_visible())
+        other.destroy()
 
 
 @unittest.skipUnless(_HAS_GTK and _HAS_DISPLAY, "需要 GTK3 与图形会话（DISPLAY）")

@@ -56,6 +56,16 @@ class ComputePositionTest(unittest.TestCase):
         self.assertEqual((x, y), (166, 266))
 
 
+@unittest.skipUnless(_HAS_GTK, "需要 GTK3")
+class PreviewThemeTest(unittest.TestCase):
+    def test_set_colors_defaults_and_override(self):
+        preview = pv_mod.ImagePreview()
+        self.assertEqual(preview._card_bg, "#1e2027")
+        preview.set_colors("#f8f8fa", "#d9dae0")
+        self.assertEqual(preview._card_bg, "#f8f8fa")
+        self.assertEqual(preview._card_border, "#d9dae0")
+
+
 @unittest.skipUnless(_HAS_GTK and _HAS_DISPLAY, "需要 GTK3 与图形会话（DISPLAY）")
 class ImagePreviewTest(unittest.TestCase):
     @classmethod

@@ -490,6 +490,11 @@ def run_daemon(detached: bool = False, verbose: bool = False) -> int:
     进程”完成（fork 之后继续初始化 GTK 在部分环境会死锁），
     进入本函数时进程已是独立后台进程。
     """
+    try:  # M_ARENA_MAX：限制 glibc 线程 arena 数量，抑制图片解码碎片滞留
+        import ctypes
+        ctypes.CDLL("libc.so.6").mallopt(-8, 2)
+    except Exception:
+        pass
     setup_logging(log_file=cfg_mod.log_path(), verbose=verbose,
                   to_stderr=not detached)
     ok, _argv = Gtk.init_check()

@@ -58,6 +58,20 @@ def search_text(entry: Entry) -> str:
     return entry.content.casefold()
 
 
+def _sql_match(kind: str, content: str, query: str) -> bool:
+    """SQLite 自定义函数：与 search_text 完全一致的匹配语义。
+
+    在 SQL 侧对完整内容匹配，列表查询只需取回截断预览，
+    避免把全部条目全文加载进内存。
+    """
+    hay = "图片 image" if kind == "image" else content.casefold()
+    return query in hay
+
+
+#: 列表预览取回的最大字符数（预览行 200 字符 + tooltip 800 字符足够）
+PREVIEW_CHARS = 800
+
+
 class Store:
     def __init__(self, path: Optional[str] = None, max_items: int = 100):
         self.path = path or default_db_path()
@@ -65,6 +79,8 @@ class Store:
         ensure_dir(os.path.dirname(self.path))
         self.conn = sqlite3.connect(self.path, timeout=3.0)
         self.conn.row_factory = sqlite3.Row
+        self.conn.create_function("clipv_match", 3, _sql_match,
+                                  deterministic=True)
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("PRAGMA busy_timeout=3000")
@@ -151,6 +167,26 @@ class Store:
             q = query.casefold()
             entries = [e for e in entries if q in search_text(e)]
         return entries
+
+    def list_previews(self, query: Optional[str] = None) -> List[Entry]:
+        """面板列表专用：搜索在 SQL 侧对全文匹配，取回的内容截断为预览。
+
+        匹配语义与 list(query=...) 完全一致；返回的 Entry.content 仅供
+        展示（预览行/tooltip），回贴等写操作必须用 get(id) 取全文。
+        """
+        q = (query or "").casefold()
+        rows = self.conn.execute(
+            "SELECT id, kind, substr(content, 1, ?) AS content, pinned,"
+            " captured_at, source_app, source_class FROM entries"
+            " WHERE clipv_match(kind, content, ?)"
+            " ORDER BY pinned DESC, captured_at DESC",
+            (PREVIEW_CHARS, q)).fetchall()
+        return [Entry.from_row(r) for r in rows]
+
+    def image_paths(self) -> List[str]:
+        """全部图片条目的文件路径（供孤儿图片清理，不加载其他内容）。"""
+        return [row[0] for row in self.conn.execute(
+            "SELECT content FROM entries WHERE kind = 'image'")]
 
     def stats(self) -> Tuple[int, int]:
         total = self.conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]

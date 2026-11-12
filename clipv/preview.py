@@ -77,6 +77,16 @@ class ImagePreview:
         self._pending: Optional[str] = None
         self._cache: Dict[str, GdkPixbuf.Pixbuf] = {}
         self._cache_order = []
+        self._card_bg = _CARD_BG
+        self._card_border = _CARD_BORDER
+
+    # ------------------------------------------------------ 主题
+    def set_colors(self, card_bg: str, border: str) -> None:
+        """跟随面板主题（深/浅色卡片保持一致的视觉语言）。"""
+        self._card_bg = card_bg
+        self._card_border = border
+        if self._win is not None:
+            self._win.queue_draw()
 
     # ------------------------------------------------------ 触发接口
     def schedule(self, path: str) -> None:
@@ -216,12 +226,12 @@ class ImagePreview:
                           w - 2 * (_SHADOW - d), h - 2 * (_SHADOW - d),
                           _RADIUS + d * 0.6)
             cr.fill()
-        r, g, b = _hex_rgb(_CARD_BG)
+        r, g, b = _hex_rgb(self._card_bg)
         cr.set_source_rgba(r, g, b, 1.0)
         _rounded_rect(cr, _SHADOW, _SHADOW,
                       w - 2 * _SHADOW, h - 2 * _SHADOW, _RADIUS)
         cr.fill_preserve()
-        r, g, b = _hex_rgb(_CARD_BORDER)
+        r, g, b = _hex_rgb(self._card_border)
         cr.set_source_rgba(r, g, b, 1.0)
         cr.set_line_width(1.0)
         cr.stroke()
