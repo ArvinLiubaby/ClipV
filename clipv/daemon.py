@@ -299,6 +299,8 @@ class Daemon:
                 log.warning("图片写回失败（文件缺失/损坏）：%s", entry.content)
                 send_notification("ClipV", "图片文件已不存在，无法复制")
                 return
+            # 回写后 GDK 会重编码 PNG（字节/路径可能变化），登记像素指纹抑制
+            self.monitor.mark_self_write_image(entry.content)
         else:
             set_clipboard(entry.content)
         # 置顶（kind 必须随条目保留，避免图片条目退回文本）

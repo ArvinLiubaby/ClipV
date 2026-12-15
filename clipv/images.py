@@ -82,14 +82,8 @@ def _encode_png(pixbuf) -> Optional[bytes]:
             return None
 
 
-def save_pixbuf_as_png(pixbuf) -> Optional[str]:
-    """把 GdkPixbuf 编码为 PNG 并存入图片目录（按内容哈希去重）。
-
-    返回文件路径；编码/写入失败返回 None。
-    """
-    raw = _encode_png(pixbuf)
-    if not raw:
-        return None
+def _store_png_bytes(raw: bytes) -> Optional[str]:
+    """按内容哈希把 PNG 字节落盘（去重）；返回文件路径，失败返回 None。"""
     digest = hashlib.sha256(raw).hexdigest()
     directory = images_dir()
     ensure_dir(directory)
@@ -105,6 +99,27 @@ def save_pixbuf_as_png(pixbuf) -> Optional[str]:
         return None
     log.debug("图片已存储（%d 字节）：%s", len(raw), path)
     return path
+
+
+def save_png_bytes(raw: bytes) -> Optional[str]:
+    """原始 PNG 字节直接落盘（内容哈希去重，免解码重编码）。
+
+    非 PNG 签名或写入失败返回 None。
+    """
+    if not raw or len(raw) < 8 or raw[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    return _store_png_bytes(raw)
+
+
+def save_pixbuf_as_png(pixbuf) -> Optional[str]:
+    """把 GdkPixbuf 编码为 PNG 并存入图片目录（按内容哈希去重）。
+
+    返回文件路径；编码/写入失败返回 None。
+    """
+    raw = _encode_png(pixbuf)
+    if not raw:
+        return None
+    return _store_png_bytes(raw)
 
 
 def save_image_file(path: str) -> Optional[str]:
