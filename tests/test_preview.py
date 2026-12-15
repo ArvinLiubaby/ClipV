@@ -60,7 +60,7 @@ class ComputePositionTest(unittest.TestCase):
 class PreviewThemeTest(unittest.TestCase):
     def test_set_colors_defaults_and_override(self):
         preview = pv_mod.ImagePreview()
-        self.assertEqual(preview._card_bg, "#1e2027")
+        self.assertEqual(preview._card_bg, "#080d14")
         preview.set_colors("#f8f8fa", "#d9dae0")
         self.assertEqual(preview._card_bg, "#f8f8fa")
         self.assertEqual(preview._card_border, "#d9dae0")

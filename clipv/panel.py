@@ -44,9 +44,9 @@ THUMB_CACHE_LIMIT = 32       # 缩略图 LRU 缓存上限
 SEARCH_DEBOUNCE_MS = 90      # 搜索输入防抖
 _FOCUS_LOSS_CHECK_MS = 120   # focus-out 后复核真实焦点的延迟
 
-_FOOTER_HINT = "↑↓ 选择 · Enter 粘贴 · Ctrl+P 固定 · Del 删除 · Esc 关闭"
+_HINT_ITEMS = (("↑↓", "选择"), ("Enter", "粘贴"), ("Ctrl+P", "固定"),
+               ("Del", "删除"), ("Esc", "关闭"))
 _CONFIRM_HINT = "再次按 Ctrl+Shift+Delete 确认清空非固定记录…"
-_HIGHLIGHT_BG = "#ffc400"   # 搜索命中高亮底色（与原实现一致）
 _GROUP_PINNED = "已固定"
 
 # 面板隐藏后把空闲堆归还 OS（glibc 默认不归还，反复重建列表会推高 RSS）
@@ -61,6 +61,7 @@ except Exception:  # 非 glibc 环境
 
 @dataclass(frozen=True)
 class Palette:
+    card_top: str
     card_bg: str
     border: str
     text: str
@@ -69,20 +70,27 @@ class Palette:
     selected_bg: str
     accent: str
     accent_soft: str
+    accent_line: str
     input_bg: str
     divider: str
     danger: str
+    danger_soft: str
 
+# 参考图取色：近黑蓝绿底（纵向渐变）+ 深灰蓝面板 + 翠绿强调 + 珊瑚红危险色
 _DARK = Palette(
-    card_bg="#1e2027", border="#33363f", text="#e9eaee", muted="#8f939e",
-    hover="#282b34", selected_bg="#2d3547", accent="#4c8dff",
-    accent_soft="rgba(76, 141, 255, 0.24)", input_bg="#26282f",
-    divider="#2c2f38", danger="#ff6b6b")
+    card_top="#101b25", card_bg="#080d14", border="#263142", text="#eef4f4",
+    muted="#8b94a6", hover="#151d2b", selected_bg="#123329",
+    accent="#30d078", accent_soft="rgba(48, 208, 120, 0.16)",
+    accent_line="rgba(48, 208, 120, 0.42)",
+    input_bg="#1c2433", divider="#1a2333", danger="#f06860",
+    danger_soft="rgba(240, 104, 96, 0.16)")
 _LIGHT = Palette(
-    card_bg="#f8f8fa", border="#d9dae0", text="#1d1e22", muted="#70747e",
-    hover="#edeef2", selected_bg="#dde8fd", accent="#2563eb",
-    accent_soft="rgba(37, 99, 235, 0.17)", input_bg="#ffffff",
-    divider="#e6e7ec", danger="#d64545")
+    card_top="#fbfdfc", card_bg="#f3f7f5", border="#d5e0db", text="#14201b",
+    muted="#5f7069", hover="#e9f1ed", selected_bg="#d7f2e3",
+    accent="#12a150", accent_soft="rgba(18, 161, 80, 0.16)",
+    accent_line="rgba(18, 161, 80, 0.38)",
+    input_bg="#ffffff", divider="#dbe5e0", danger="#d64545",
+    danger_soft="rgba(214, 69, 69, 0.14)")
 
 
 def resolve_theme(setting: str) -> str:
@@ -239,14 +247,43 @@ class ClipvPanel(Gtk.Window):
         footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         footer.set_margin_start(2)
         footer.set_margin_end(2)
-        self.hint_label = Gtk.Label(label=_FOOTER_HINT)
+        # 空闲态：按键帽 + 操作名；toast 态：文字反馈（同一位置用 Stack 切换）
+        self.hint_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        self.hint_box.set_valign(Gtk.Align.CENTER)
+        for keys, action in _HINT_ITEMS:
+            item = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            kbd = Gtk.Label(label=keys)
+            kbd.set_valign(Gtk.Align.CENTER)
+            kbd.get_style_context().add_class("clipv-kbd")
+            act = Gtk.Label(label=action)
+            act.get_style_context().add_class("clipv-hint-item")
+            item.pack_start(kbd, False, False, 0)
+            item.pack_start(act, False, False, 0)
+            self.hint_box.pack_start(item, False, False, 0)
+        self.hint_label = Gtk.Label(label="")
         self.hint_label.set_xalign(0)
         self.hint_label.set_ellipsize(Pango.EllipsizeMode.END)
         self.hint_label.get_style_context().add_class("clipv-hint")
+        self.footer_stack = Gtk.Stack()
+        self.footer_stack.set_transition_type(Gtk.StackTransitionType.NONE)
+        self.footer_stack.set_valign(Gtk.Align.CENTER)
+        self.footer_stack.add_named(self.hint_box, "hint")
+        self.footer_stack.add_named(self.hint_label, "toast")
+        # 角标徽章：翠绿柔光胶囊（圆点 + 计数）
+        self.count_badge = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                                   spacing=6)
+        self.count_badge.set_valign(Gtk.Align.CENTER)
+        self.count_badge.get_style_context().add_class("clipv-count")
+        self.count_dot = Gtk.Box()
+        self.count_dot.set_size_request(6, 6)
+        self.count_dot.set_valign(Gtk.Align.CENTER)
+        self.count_dot.get_style_context().add_class("clipv-count-dot")
         self.count_label = Gtk.Label(label="")
-        self.count_label.get_style_context().add_class("clipv-count")
-        footer.pack_start(self.hint_label, True, True, 0)
-        footer.pack_end(self.count_label, False, False, 0)
+        self.count_label.get_style_context().add_class("clipv-count-text")
+        self.count_badge.pack_start(self.count_dot, False, False, 0)
+        self.count_badge.pack_start(self.count_label, False, False, 0)
+        footer.pack_start(self.footer_stack, True, True, 0)
+        footer.pack_end(self.count_badge, False, False, 0)
         card.pack_start(footer, False, False, 0)
 
         # 只显示子部件（窗口本身保持隐藏，show_at_cursor 时才显示）
@@ -261,57 +298,92 @@ class ClipvPanel(Gtk.Window):
             background: {p.input_bg};
             color: {p.text};
             border: 1px solid {p.border};
-            border-radius: 8px;
-            padding: 7px 10px;
+            border-radius: 10px;
+            padding: 9px 12px;
             box-shadow: none;
+            caret-color: {p.accent};
         }}
         entry.clipv-search:focus {{ border-color: {p.accent}; }}
+        entry.clipv-search selection {{
+            background-color: {p.accent_soft};
+            color: {p.text};
+        }}
+        entry.clipv-search image {{ color: {p.muted}; }}
         #clipv-list {{ background: transparent; }}
         #clipv-list row {{
-            margin: 1px 6px;
+            margin: 2px 8px;
             padding: 0;
-            border-radius: 8px;
-            border-left-width: 3px;
-            border-left-style: solid;
-            border-left-color: transparent;
+            border-radius: 10px;
+            border-width: 1px 1px 1px 3px;
+            border-style: solid;
+            border-color: transparent;
         }}
         #clipv-list row:hover {{ background: {p.hover}; }}
         #clipv-list row:selected {{
             background: {p.selected_bg};
+            border-color: {p.accent_soft};
             border-left-color: {p.accent};
         }}
-        #clipv-list row.clipv-divider {{
-            border-bottom-style: solid;
-            border-bottom-width: 1px;
-            border-bottom-color: {p.divider};
-        }}
+        #clipv-list row.clipv-divider {{ border-bottom-color: {p.divider}; }}
         .clipv-thumb {{ background: transparent; }}
         label.clipv-preview {{ color: {p.text}; }}
         label.clipv-meta {{ color: {p.muted}; font-size: 11px; }}
-        label.clipv-hint {{ color: {p.muted}; font-size: 18px; }}
+        label.clipv-kbd {{
+            background: {p.input_bg};
+            color: {p.text};
+            border: 1px solid {p.border};
+            border-bottom-width: 2px;
+            border-radius: 5px;
+            padding: 0 6px;
+            font-size: 11px;
+            font-weight: 600;
+        }}
+        label.clipv-hint-item {{ color: {p.muted}; font-size: 13px; }}
+        label.clipv-hint {{ color: {p.muted}; font-size: 15px; }}
         label.clipv-hint.clipv-toast {{ color: {p.accent}; }}
         label.clipv-hint.clipv-danger {{ color: {p.danger}; }}
-        label.clipv-count {{ color: {p.muted}; font-size: 18px; }}
-        label.clipv-empty {{ color: {p.muted}; font-size: 13px; }}
-        button.clipv-pin, button.clipv-del {{
-            background: transparent;
-            border: none;
-            box-shadow: none;
-            min-width: 22px;
-            min-height: 22px;
-            padding: 0;
-            margin: 0;
-            color: {p.muted};
+        box.clipv-count {{
+            background: {p.accent_soft};
+            border: 1px solid {p.accent_line};
+            border-radius: 999px;
+            padding: 2px 9px 2px 8px;
         }}
-        button.clipv-pin:hover {{ color: {p.text}; background: {p.hover}; }}
-        button.clipv-pin.clipv-pinned {{ color: {p.accent}; background: {p.accent_soft}; }}
-        button.clipv-del {{ transition: opacity 120ms ease; }}
-        button.clipv-del:hover {{ color: {p.danger}; background: {p.hover}; }}
+        box.clipv-count-dot {{
+            background: {p.accent};
+            border-radius: 999px;
+            min-width: 6px;
+            min-height: 6px;
+        }}
+        label.clipv-count-text {{
+            color: {p.accent};
+            font-size: 12px;
+            font-weight: 600;
+        }}
+        label.clipv-empty {{ color: {p.muted}; font-size: 13px; }}
+        box.clipv-group-bar {{
+            background: {p.accent};
+            border-radius: 2px;
+        }}
         label.clipv-group {{
             color: {p.muted};
             font-size: 11px;
             font-weight: bold;
         }}
+        button.clipv-pin, button.clipv-del {{
+            background: transparent;
+            border: none;
+            box-shadow: none;
+            min-width: 24px;
+            min-height: 24px;
+            padding: 0;
+            margin: 0;
+            border-radius: 8px;
+            color: {p.muted};
+        }}
+        button.clipv-pin:hover {{ color: {p.text}; background: {p.hover}; }}
+        button.clipv-pin.clipv-pinned {{ color: {p.accent}; background: {p.accent_soft}; }}
+        button.clipv-del {{ transition: opacity 120ms ease; }}
+        button.clipv-del:hover {{ color: {p.danger}; background: {p.danger_soft}; }}
         .clipv-scroll scrollbar {{
             background: transparent;
             border: none;
@@ -323,7 +395,7 @@ class ClipvPanel(Gtk.Window):
             min-height: 6px;
             margin: 2px;
         }}
-        .clipv-scroll scrollbar slider:hover {{ background: {p.text}; }}
+        .clipv-scroll scrollbar slider:hover {{ background: {p.accent}; }}
         """
 
     def _apply_theme(self) -> None:
@@ -366,13 +438,33 @@ class ClipvPanel(Gtk.Window):
                           w - 2 * (MARGIN - d), h - 2 * (MARGIN - d),
                           RADIUS + d * 0.8)
             cr.fill()
-        # 卡片底与边框
-        r, g, b = _hex_rgb(self.palette_.card_bg)
-        cr.set_source_rgba(r, g, b, 1.0)
-        _rounded_rect(cr, MARGIN, MARGIN, w - 2 * MARGIN, h - 2 * MARGIN, RADIUS)
-        cr.fill_preserve()
+        # 卡片底：纵向渐变（顶亮底深，参考图氛围）
+        card_h = h - 2 * MARGIN
+        r0, g0, b0 = _hex_rgb(self.palette_.card_top)
+        r1, g1, b1 = _hex_rgb(self.palette_.card_bg)
+        grad = cairo.LinearGradient(0, MARGIN, 0, MARGIN + card_h * 0.55)
+        grad.add_color_stop_rgb(0.0, r0, g0, b0)
+        grad.add_color_stop_rgb(1.0, r1, g1, b1)
+        cr.set_source(grad)
+        _rounded_rect(cr, MARGIN, MARGIN, w - 2 * MARGIN, card_h, RADIUS)
+        cr.fill()
+        # 顶部翠绿微光（裁剪在卡片圆角内）
+        ar, ag, ab = _hex_rgb(self.palette_.accent)
+        glow = 0.10 if self.theme == "dark" else 0.05
+        cr.save()
+        _rounded_rect(cr, MARGIN, MARGIN, w - 2 * MARGIN, card_h, RADIUS)
+        cr.clip()
+        ga = cairo.LinearGradient(0, MARGIN, 0, MARGIN + card_h * 0.30)
+        ga.add_color_stop_rgba(0.0, ar, ag, ab, glow)
+        ga.add_color_stop_rgba(1.0, ar, ag, ab, 0.0)
+        cr.set_source(ga)
+        cr.rectangle(MARGIN, MARGIN, w - 2 * MARGIN, card_h * 0.30)
+        cr.fill()
+        cr.restore()
+        # 卡片边框
         r, g, b = _hex_rgb(self.palette_.border)
         cr.set_source_rgba(r, g, b, 1.0)
+        _rounded_rect(cr, MARGIN, MARGIN, w - 2 * MARGIN, card_h, RADIUS)
         cr.set_line_width(1.0)
         cr.stroke()
         return False
@@ -480,13 +572,20 @@ class ClipvPanel(Gtk.Window):
         row = Gtk.ListBoxRow()
         row.set_selectable(False)
         row.set_activatable(False)
+        hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        hbox.set_margin_start(14)
+        hbox.set_margin_top(8)
+        hbox.set_margin_bottom(2)
+        bar = Gtk.Box()
+        bar.set_size_request(3, 11)
+        bar.set_valign(Gtk.Align.CENTER)
+        bar.get_style_context().add_class("clipv-group-bar")
         label = Gtk.Label(label=_GROUP_PINNED)
         label.set_xalign(0)
         label.get_style_context().add_class("clipv-group")
-        label.set_margin_start(19)
-        label.set_margin_top(6)
-        label.set_margin_bottom(2)
-        row.add(label)
+        hbox.pack_start(bar, False, False, 0)
+        hbox.pack_start(label, False, False, 0)
+        row.add(hbox)
         row.show_all()
         return row
 
@@ -635,24 +734,24 @@ class ClipvPanel(Gtk.Window):
             meta += f" · {entry.source_app}"
         return meta
 
-    @staticmethod
-    def _preview_markup(text: str, query: str) -> str:
-        """预览行 Pango markup：命中搜索关键词的片段加高亮底色。"""
+    def _preview_markup(self, text: str, query: str) -> str:
+        """预览行 Pango markup：命中搜索关键词的片段加翠绿高亮底色。"""
         qf = query.strip().casefold()
         if not qf or qf not in text.casefold():
             return GLib.markup_escape_text(text)
         out: List[str] = []
         pos = 0
         qlen = len(qf)
+        fold = text.casefold()
         while True:
-            idx = text.casefold().find(qf, pos)
+            idx = fold.find(qf, pos)
             if idx < 0:
                 out.append(GLib.markup_escape_text(text[pos:]))
                 break
             if idx > pos:
                 out.append(GLib.markup_escape_text(text[pos:idx]))
             hit = GLib.markup_escape_text(text[idx:idx + qlen])
-            out.append(f'<span bgcolor="{_HIGHLIGHT_BG}" bgalpha="28%">'
+            out.append(f'<span bgcolor="{self.palette_.accent}" bgalpha="28%">'
                        f"{hit}</span>")
             pos = idx + qlen
         return "".join(out)
@@ -953,6 +1052,7 @@ class ClipvPanel(Gtk.Window):
         ctx.remove_class("clipv-toast")
         ctx.add_class("clipv-danger")
         self.hint_label.set_text(_CONFIRM_HINT)
+        self.footer_stack.set_visible_child_name("toast")
         self._schedule_footer_reset(2500)
 
     # ------------------------------------------------------------ 反馈
@@ -961,6 +1061,7 @@ class ClipvPanel(Gtk.Window):
         ctx.remove_class("clipv-danger")
         ctx.add_class("clipv-toast")
         self.hint_label.set_text(text)
+        self.footer_stack.set_visible_child_name("toast")
         self._schedule_footer_reset(1800)
 
     def _schedule_footer_reset(self, ms: int) -> None:
@@ -978,7 +1079,8 @@ class ClipvPanel(Gtk.Window):
         ctx = self.hint_label.get_style_context()
         ctx.remove_class("clipv-toast")
         ctx.remove_class("clipv-danger")
-        self.hint_label.set_text(_FOOTER_HINT)
+        self.hint_label.set_text("")
+        self.footer_stack.set_visible_child_name("hint")
         return False
 
     # ------------------------------------------------------------ 窗口事件

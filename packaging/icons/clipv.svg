@@ -1,10 +1,22 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" version="1">
- <!-- ClipV 应用图标：与桌面磁盘图标同族（Papirus 扁平、48 网格 rx9、
-      20% 黑阴影 + 顶部白高光、白色字母）。
-      色板：Papirus 官方 blue #5294e2。
-      不带进度条：容量条是磁盘图标专属语义，应用图标不承载无语义装饰。 -->
+ <!-- ClipV 应用图标：与桌面磁盘图标同族几何（48 网格、40×40 tile、rx9、
+      20% 黑阴影 + 顶部白高光），换用面板同源风格：深蓝绿渐变底 +
+      顶部翠绿微光 + 翠绿 V（#30d078），细描边提升深色壁纸下的辨识度。 -->
+ <defs>
+  <linearGradient id="tile" gradientUnits="userSpaceOnUse" x1="0" y1="4" x2="0" y2="44">
+   <stop offset="0" stop-color="#182631"/>
+   <stop offset="0.5" stop-color="#0d1620"/>
+   <stop offset="1" stop-color="#080d14"/>
+  </linearGradient>
+  <linearGradient id="glow" gradientUnits="userSpaceOnUse" x1="0" y1="4" x2="0" y2="27">
+   <stop offset="0" stop-color="#30d078" stop-opacity="0.38"/>
+   <stop offset="1" stop-color="#30d078" stop-opacity="0"/>
+  </linearGradient>
+ </defs>
  <rect style="opacity:0.2" width="40" height="40" x="4" y="5" rx="9" ry="9"/>
- <rect style="fill:#5294e2" width="40" height="40" x="4" y="4" rx="9" ry="9"/>
+ <rect width="40" height="40" x="4" y="4" rx="9" ry="9" fill="url(#tile)"/>
+ <rect width="40" height="40" x="4" y="4" rx="9" ry="9" fill="url(#glow)"/>
  <path style="fill:#ffffff;opacity:0.2" d="M 13,4 C 8.029,4 4,8.029 4,13 V 14 C 4,9.029 8.029,5 13,5 H 35 C 39.971,5 44,9.029 44,14 V 13 C 44,8.029 39.971,4 35,4 Z"/>
- <text x="24" y="32" font-family="sans-serif" font-weight="bold" font-size="22" fill="#ffffff" text-anchor="middle">V</text>
+ <rect x="4.5" y="4.5" width="39" height="39" rx="8.5" fill="none" stroke="#2c3c4e" stroke-width="1"/>
+ <text x="24" y="32" font-family="sans-serif" font-weight="bold" font-size="22" fill="#30d078" text-anchor="middle">V</text>
 </svg>

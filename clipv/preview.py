@@ -31,8 +31,8 @@ _SHADOW = 6               # 阴影留白
 _PAD = 8                  # 图片与卡片边缘的间距
 _RADIUS = 10              # 卡片圆角
 _CACHE_LIMIT = 8          # 预览图缓存数量上限
-_CARD_BG = "#1e2027"      # 与面板深色卡片一致
-_CARD_BORDER = "#33363f"
+_CARD_BG = "#080d14"      # 默认深色卡片（与面板卡片底一致，实际由面板注入）
+_CARD_BORDER = "#263142"
 
 
 def _hex_rgb(value: str) -> Tuple[float, float, float]:

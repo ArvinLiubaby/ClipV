@@ -1,4 +1,4 @@
 """ClipV —— Linux 剪贴板历史管理工具（类似 Windows Win+V）。"""
 
-__version__ = "2.2.0"
+__version__ = "2.3.2"
 __app_name__ = "ClipV"
