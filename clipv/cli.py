@@ -16,11 +16,13 @@ import sys
 import time
 from typing import Any, Dict, List, Optional
 
-from . import __app_name__, __version__, config as cfg_mod, ipc
+from . import __app_name__, __version__, config as cfg_mod, ipc, wlclip
 from .config import Config, ConfigError, default_db_path
-from .images import gc_orphan_images, png_size
+from .images import (IMAGE_KIND, gc_orphan_images, is_image_path, png_size,
+                     save_image_bytes, save_image_file, save_png_bytes,
+                     uri_to_path)
 from .store import Store, open_store
-from .util import relative_time, setup_logging
+from .util import relative_time, setup_logging, truncate_text
 
 # ---------------------------------------------------------------- 工具
 
@@ -196,23 +198,104 @@ def cmd_add(args) -> int:
     return 0
 
 
-def cmd_ingest(_args) -> int:
-    """隐藏命令：Wayland 下由 `wl-paste --watch` 逐次调用，stdin 为剪贴板内容。"""
-    raw = sys.stdin.buffer.read()
-    content = raw.decode("utf-8", errors="replace")
-    if not content.strip():
-        return 0
+_INGEST_MAX_BYTES = wlclip.MAX_FETCH_BYTES   # 单次读取上限（文本+图片）
+
+
+def _ingest_capture(mime: str, raw: bytes):
+    """按 MIME 将一次 Wayland 剪贴板载荷转为 (kind, 内容或图片路径)。
+
+    返回 None 表示不可识别（空内容/二进制乱码等），避免把坏数据写入历史：
+    - 图片：image/png 原始字节直存；其余图片格式解码转 PNG；
+    - 文本：若为图片文件路径/URI 则转存为图片条目，其余按文本记录。
+    """
+    if not raw:
+        return None
+    base = (mime or "").split(";", 1)[0].strip().lower()
+    if base == "image/png" or (not base and raw.startswith(wlclip.PNG_SIGNATURE)):
+        saved = save_png_bytes(raw)
+        return (IMAGE_KIND, saved) if saved else None
+    if wlclip.is_image_mime(mime):
+        saved = save_image_bytes(raw)
+        return (IMAGE_KIND, saved) if saved else None
     try:
-        ipc.call({"cmd": "add", "content": content}, timeout=5)
-        return 0
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        if base.startswith("text/"):
+            text = raw.decode("utf-8", errors="replace")
+        else:
+            # 老版 wl-paste 不提供 CLIPBOARD_TYPE 时，未标注的二进制按图片尝试
+            saved = save_image_bytes(raw)
+            return (IMAGE_KIND, saved) if saved else None
+    if not text.strip():
+        return None
+    path = uri_to_path(text)
+    if path and is_image_path(path):
+        saved = save_image_file(path)
+        if saved:
+            return IMAGE_KIND, saved
+    return "text", text
+
+
+def _submit_ingest(kind: str, content: str) -> None:
+    """把采集结果提交给守护进程；守护进程未运行时直接写存储。"""
+    try:
+        resp = ipc.call({"cmd": "add", "content": content, "kind": kind},
+                        timeout=5)
+        if resp.get("ok"):
+            return
     except ipc.IpcError:
         pass
     config = Config.load()
     store = open_store(config)
     try:
-        store.add(content)
+        if kind == "text":
+            max_bytes = int(config.get("history.max_item_kb")) * 1024
+            content = truncate_text(content, max_bytes)
+        store.add(content, kind=kind)
     finally:
         store.close()
+
+
+def cmd_ingest(_args) -> int:
+    """隐藏命令：Wayland 下由 `wl-paste --watch` 逐次调用。
+
+    wl-paste 在子进程环境提供 CLIPBOARD_TYPE（stdin 数据的 MIME）与
+    CLIPBOARD_STATE（data / sensitive / nil）：
+    - sensitive（KDE 密码管理器标记）与 nil（剪贴板被清空）直接跳过；
+    - 若选区同时提供图片（如浏览器"复制图片"也带文本），优先补读图片；
+    - 图片字节流走图片仓库（png 直存/其余转 png），文本走原逻辑。
+    """
+    try:
+        raw = sys.stdin.buffer.read(_INGEST_MAX_BYTES + 1)
+    except (OSError, ValueError):
+        raw = b""
+    state = os.environ.get("CLIPBOARD_STATE", "data").strip().lower()
+    if state in ("sensitive", "nil"):
+        return 0
+    mime = (os.environ.get("CLIPBOARD_TYPE") or "").strip()
+    base = mime.split(";", 1)[0].strip().lower()
+    if len(raw) > _INGEST_MAX_BYTES:
+        if wlclip.is_image_mime(mime):
+            return 0   # 图片超限拒绝，避免写入截断损坏的 PNG
+        raw = raw[:_INGEST_MAX_BYTES]   # 文本随后由 max_item_kb 截断
+
+    capture = None
+    if not base.startswith("image/"):
+        image_mime = wlclip.preferred_image_mime(wlclip.list_types())
+        if image_mime:
+            data = wlclip.fetch(image_mime)
+            if data:
+                capture = _ingest_capture(image_mime, data)
+    if capture is None:
+        capture = _ingest_capture(mime, raw)
+    if capture is None:
+        return 0
+    kind, content = capture
+    try:
+        _submit_ingest(kind, content)
+    except Exception as exc:  # wl-paste --watch 子进程失败不应影响桌面
+        _err(f"剪贴板内容记录失败：{exc}")
+        return 1
     return 0
 
 
@@ -343,7 +426,14 @@ def _gsettings_get(schema: str, key: str) -> Any:
         try:
             return ast.literal_eval(text)
         except (ValueError, SyntaxError):
-            return text.strip("'")
+            pass
+        # gsettings 对空数组等会带 GVariant 类型注解输出，如 "@as []"
+        if text.startswith("@") and " " in text:
+            try:
+                return ast.literal_eval(text.split(" ", 1)[1])
+            except (ValueError, SyntaxError):
+                pass
+        return text.strip("'")
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -362,6 +452,44 @@ def _hotkey_to_gsettings(hotkey: str) -> str:
     order = [("<Super>", "super"), ("<Ctrl>", "ctrl"), ("<Alt>", "alt"),
              ("<Shift>", "shift")]
     return "".join(token for token, mod in order if mod in mods) + key
+
+
+# ---------------------------------------------------------------- GNOME 快捷键
+
+_GNOME_MEDIA_SCHEMA = "org.gnome.settings-daemon.plugins.media-keys"
+_GNOME_KEYBINDINGS_KEY = "custom-keybindings"
+_GNOME_CUSTOM_ROOT = ("/org/gnome/settings-daemon/plugins/media-keys/"
+                      "custom-keybindings/")
+
+
+def _is_gnome_desktop(desktop: Optional[str] = None) -> bool:
+    """是否 GNOME 系桌面（含 Ubuntu/Pop/Unity 等使用同一自定义快捷键 schema）。"""
+    value = (desktop if desktop is not None
+             else os.environ.get("XDG_CURRENT_DESKTOP", "")).lower()
+    return any(name in value for name in ("gnome", "unity", "ubuntu", "pop"))
+
+
+def _gvariant_str(value: str) -> str:
+    """字符串转为 gsettings set 可接受的 GVariant 文本字面量。"""
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def _gnome_entry_schema(path: str) -> str:
+    return ("org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:"
+            f"{path}")
+
+
+def _gnome_custom_list() -> List[str]:
+    value = _gsettings_get(_GNOME_MEDIA_SCHEMA, _GNOME_KEYBINDINGS_KEY) or []
+    if isinstance(value, str):
+        value = [value]
+    return [p for p in value if isinstance(p, str) and p]
+
+
+def _binding_matches(binding: Any, binding_text: str) -> bool:
+    if isinstance(binding, (list, tuple)):
+        return binding_text in binding
+    return isinstance(binding, str) and binding_text in binding
 
 
 def _reload_cinnamon_customs() -> bool:
@@ -387,30 +515,41 @@ def de_binds_toggle(hotkey: str) -> bool:
     """检测桌面环境是否已把 hotkey 绑定到本工具的 toggle 命令。
 
     守护进程用它避免与桌面环境快捷键"双路径"重复触发：
-    如 Cinnamon 的 `clipv shortcut install` 已写入绑定，则不再自主抢占注册。
-    目前仅实现 Cinnamon；其他桌面返回 False（由守护进程自主注册）。
+    如 Cinnamon / GNOME 的 `clipv shortcut install` 已写入绑定，则不再
+    自主抢占注册；Wayland 下也用于判断热键是否已由桌面接管。
+    支持 Cinnamon 与 GNOME 系（GNOME/Ubuntu/Pop/Unity）；其他桌面返回 False。
     """
     if not shutil.which("gsettings"):
         return False
-    if "cinnamon" not in os.environ.get("XDG_CURRENT_DESKTOP", "").lower():
-        return False
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
     try:
         binding_text = _hotkey_to_gsettings(hotkey)
     except (ValueError, ConfigError):
         return False
-    schema = "org.cinnamon.desktop.keybindings"
-    custom_list = _gsettings_get(schema, "custom-list") or []
-    if isinstance(custom_list, str):
-        custom_list = [custom_list]
-    for idx in custom_list:
-        schema_path = (f"org.cinnamon.desktop.keybindings.custom-keybinding:"
-                       f"/org/cinnamon/desktop/keybindings/custom-keybindings/{idx}/")
-        binding = _gsettings_get(schema_path, "binding")
-        if not isinstance(binding, list) or binding_text not in binding:
-            continue
-        command = _gsettings_get(schema_path, "command")
-        if isinstance(command, str) and "clipv" in command and "toggle" in command:
-            return True
+    if "cinnamon" in desktop:
+        schema = "org.cinnamon.desktop.keybindings"
+        custom_list = _gsettings_get(schema, "custom-list") or []
+        if isinstance(custom_list, str):
+            custom_list = [custom_list]
+        for idx in custom_list:
+            schema_path = (f"org.cinnamon.desktop.keybindings.custom-keybinding:"
+                           f"/org/cinnamon/desktop/keybindings/custom-keybindings/{idx}/")
+            binding = _gsettings_get(schema_path, "binding")
+            if not isinstance(binding, list) or binding_text not in binding:
+                continue
+            command = _gsettings_get(schema_path, "command")
+            if isinstance(command, str) and "clipv" in command and "toggle" in command:
+                return True
+        return False
+    if _is_gnome_desktop(desktop):
+        for path in _gnome_custom_list():
+            schema_path = _gnome_entry_schema(path)
+            binding = _gsettings_get(schema_path, "binding")
+            if not _binding_matches(binding, binding_text):
+                continue
+            command = _gsettings_get(schema_path, "command")
+            if isinstance(command, str) and "clipv" in command and "toggle" in command:
+                return True
     return False
 
 
@@ -502,6 +641,92 @@ def _shortcut_remove_cinnamon() -> int:
     return 0
 
 
+def _shortcut_install_gnome(hotkey: str, command: str) -> int:
+    """把快捷键写入 GNOME 系桌面自定义快捷键（gsettings，Wayland 下同样生效）。"""
+    binding_text = _hotkey_to_gsettings(hotkey)
+    custom_list = _gnome_custom_list()
+
+    existing_same_command: Optional[str] = None
+    existing_same_binding: Optional[str] = None
+    for path in custom_list:
+        schema_path = _gnome_entry_schema(path)
+        cmd = _gsettings_get(schema_path, "command")
+        binding = _gsettings_get(schema_path, "binding")
+        if isinstance(cmd, str) and "clipv" in cmd and "toggle" in cmd:
+            existing_same_command = path
+        if _binding_matches(binding, binding_text):
+            existing_same_binding = path
+
+    target_path = existing_same_command or existing_same_binding
+    if target_path is None:
+        used = set()
+        for path in custom_list:
+            tail = path.rstrip("/").rsplit("/", 1)[-1]
+            if tail.startswith("custom") and tail[6:].isdigit():
+                used.add(int(tail[6:]))
+        n = 0
+        while n in used:
+            n += 1
+        target_path = f"{_GNOME_CUSTOM_ROOT}custom{n}/"
+        new_list = list(custom_list) + [target_path]
+        if not _gsettings_set(_GNOME_MEDIA_SCHEMA, _GNOME_KEYBINDINGS_KEY,
+                              repr(new_list)):
+            _err("写入 GNOME 自定义快捷键列表失败")
+            return 1
+        backup = {"desktop": "gnome", "action": "created", "path": target_path}
+    else:
+        entry = _gnome_entry_schema(target_path)
+        backup = {
+            "desktop": "gnome", "action": "modified", "path": target_path,
+            "name": _gsettings_get(entry, "name"),
+            "binding": _gsettings_get(entry, "binding"),
+            "command": _gsettings_get(entry, "command"),
+        }
+    cfg_mod.ensure_dir(cfg_mod.state_dir())
+    with open(_STATE_KEYS_BACKUP, "w", encoding="utf-8") as fh:
+        json.dump(backup, fh, ensure_ascii=False, indent=2)
+
+    entry = _gnome_entry_schema(target_path)
+    ok = (_gsettings_set(entry, "name", _gvariant_str("ClipV 剪贴板历史"))
+          and _gsettings_set(entry, "binding", _gvariant_str(binding_text))
+          and _gsettings_set(entry, "command",
+                             _gvariant_str(f"{command} toggle")))
+    if not ok:
+        _err("写入 GNOME 快捷键失败")
+        return 1
+    print(f"已将 {hotkey} 绑定到 `clipv toggle`（原绑定已备份，可用 "
+          f"`clipv shortcut remove` 还原）")
+    return 0
+
+
+def _shortcut_remove_gnome() -> int:
+    try:
+        with open(_STATE_KEYS_BACKUP, "r", encoding="utf-8") as fh:
+            backup = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        _err("没有可还原的快捷键备份（仅支持还原本工具修改的绑定）")
+        return 1
+    if backup.get("desktop") != "gnome":
+        _err("备份不属于当前桌面环境")
+        return 1
+    path = backup.get("path", "")
+    if backup.get("action") == "created":
+        new_list = [p for p in _gnome_custom_list() if p != path]
+        _gsettings_set(_GNOME_MEDIA_SCHEMA, _GNOME_KEYBINDINGS_KEY,
+                       repr(new_list))
+    else:
+        entry = _gnome_entry_schema(path)
+        _gsettings_set(entry, "name",
+                       _gvariant_str(str(backup.get("name") or "")))
+        _gsettings_set(entry, "binding",
+                       _gvariant_str(str(backup.get("binding") or "")))
+        _gsettings_set(entry, "command",
+                       _gvariant_str(str(backup.get("command") or "")))
+    os.unlink(_STATE_KEYS_BACKUP)
+    print("快捷键绑定已还原")
+    return 0
+
+
 def cmd_shortcut(args) -> int:
     if args.action == "edit":
         # 打开图形化快捷键设置对话框（由守护进程弹出，与托盘菜单同一入口）
@@ -522,21 +747,32 @@ def cmd_shortcut(args) -> int:
         return _fail(resp)
     hotkey = Config.load().get("hotkey.toggle")
     command = _clipv_command()
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
     if args.action == "install":
         gsettings = shutil.which("gsettings")
-        desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
         if gsettings and "cinnamon" in desktop:
             return _shortcut_install_cinnamon(hotkey, command)
+        if gsettings and _is_gnome_desktop(desktop):
+            return _shortcut_install_gnome(hotkey, command)
         print("未检测到可自动配置的桌面环境，请手动绑定：")
         print(f"  快捷键 {hotkey} → 命令 `{command} toggle`")
-        print("  GNOME：设置 → 键盘 → 自定义快捷键")
+        print("  GNOME / Ubuntu：设置 → 键盘 → 自定义快捷键"
+              "（或安装 gsettings 后重新运行本命令）")
         print("  KDE：系统设置 → 快捷键 → 自定义快捷键（命令处填上述命令）")
-        print("  Sway/Hyprland：在配置文件里绑定 exec " + f"'{command} toggle'")
+        print("  Sway/Hyprland：在配置里绑定 exec " + f"'{command} toggle'")
         return 1
     if args.action == "remove":
-        desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+        try:
+            with open(_STATE_KEYS_BACKUP, "r", encoding="utf-8") as fh:
+                backup = json.load(fh)
+        except (OSError, json.JSONDecodeError):
+            backup = None
+        if isinstance(backup, dict) and backup.get("desktop") == "gnome":
+            return _shortcut_remove_gnome()
         if "cinnamon" in desktop:
             return _shortcut_remove_cinnamon()
+        if _is_gnome_desktop(desktop):
+            return _shortcut_remove_gnome()
         _err("当前桌面环境不支持自动还原，请手动删除自定义快捷键")
         return 1
     _err(f"未知操作：{args.action}")
@@ -566,7 +802,7 @@ def cmd_about(_args) -> int:
 
 # ---------------------------------------------------------------- doctor
 
-def _doctor_hotkey(daemon_ok: bool) -> None:
+def _doctor_hotkey(daemon_ok: bool, session=None) -> None:
     config = Config.load()
     hotkey = config.get("hotkey.toggle")
     if daemon_ok:
@@ -580,13 +816,26 @@ def _doctor_hotkey(daemon_ok: bool) -> None:
             elif owner == "conflict" or data.get("hotkey_conflict"):
                 print(f"  ⚠ 全局热键 {hotkey}：注册失败（被其他程序占用）")
                 print("    建议：clipv shortcut install（自动重绑）")
+            elif owner == "de-unbound":
+                print(f"  – 全局热键 {hotkey}：当前 Wayland 会话无法自主注册")
+                print("    建议：clipv shortcut install（GNOME/Cinnamon 可自动绑定；"
+                      "其他桌面请把 `clipv toggle` 绑到该组合）")
             else:
                 print(f"  – 全局热键 {hotkey}：未注册")
             return
         except ipc.IpcError:
             pass
     # 守护进程未运行时做无副作用探测
-    if not os.environ.get("DISPLAY"):
+    if session is not None and session.is_wayland:
+        if de_binds_toggle(hotkey):
+            print(f"  ✓ 全局热键 {hotkey}：桌面环境已绑定 `clipv toggle`")
+        else:
+            print(f"  – 全局热键 {hotkey}：Wayland 下需桌面环境绑定 `clipv toggle`")
+            print("    可用 `clipv shortcut install` 自动配置（GNOME/Cinnamon），"
+                  "或手动在系统设置绑定")
+        return
+    if (session is not None and not session.is_x11) \
+            or not os.environ.get("DISPLAY"):
         print(f"  – 全局热键 {hotkey}：非 X11 会话，需桌面环境绑定 `clipv toggle`")
         return
     try:
@@ -652,18 +901,20 @@ def cmd_doctor(_args) -> int:
     else:
         print(f"存储：{db_path}（尚未创建）")
 
-    _doctor_hotkey(running)
+    _doctor_hotkey(running, session)
 
     if session.is_x11:
         print("剪贴板监听：✓ X11 GTK owner-change 信号（含来源应用/忽略列表）")
     elif session.is_wayland:
-        if session.wl_data_control:
-            print("剪贴板监听：✓ wl-paste --watch（合成器支持 data-control）")
+        if not session.has_tool("wl-paste"):
+            print("剪贴板监听：✗ 未安装 wl-clipboard"
+                  "（sudo apt install wl-clipboard）")
+        elif session.wl_data_control:
+            print("剪贴板监听：✓ wl-paste --watch（文本 + 图片；"
+                  "合成器支持 data-control）")
         else:
             print("剪贴板监听：⚠ 降级——合成器不支持 data-control，后台无法监听")
             print("  说明：旧版 GNOME 等环境需登录 X11 会话，或等待合成器支持")
-            if not session.has_tool("wl-paste"):
-                print("  另外未安装 wl-clipboard（sudo apt install wl-clipboard）")
     else:
         print("剪贴板监听：✗ 无图形会话")
 

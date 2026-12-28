@@ -105,10 +105,29 @@ class Daemon:
         return True
 
     def _grab_hotkey(self) -> None:
+        hotkey = self.config.get("hotkey.toggle")
         if self.x11 is None:
+            if not self.session.is_wayland:
+                return
+            # Wayland：普通应用无法抢占全局热键，只能由桌面环境绑定
+            # `clipv toggle`（Cinnamon/GNOME 可经 shortcut install 自动写入）
+            de_bound = False
+            try:
+                from .cli import de_binds_toggle
+                de_bound = de_binds_toggle(hotkey)
+            except Exception:
+                log.debug("桌面环境快捷键检测失败", exc_info=True)
+            if de_bound:
+                self._hotkey_owner = "de"
+                log.info("桌面环境已绑定 %s → clipv toggle（Wayland）", hotkey)
+            else:
+                self._hotkey_owner = "de-unbound"
+                log.info(
+                    "Wayland 会话无法自主注册全局热键：请将 %s 绑定到 "
+                    "`clipv toggle`（GNOME/Cinnamon 可运行 `clipv shortcut install`）",
+                    hotkey)
             return
         from .x11util import HotkeyConflict, X11Unavailable
-        hotkey = self.config.get("hotkey.toggle")
         # 桌面环境已把该热键绑定到 `clipv toggle`（如 shortcut install 写入
         # 的 Cinnamon 快捷键）时优先让 DE 处理；但需实测 DE 是否真正持有
         # 该热键——部分桌面在绑定变更后会注销却未能重注册（空窗），
@@ -194,8 +213,12 @@ class Daemon:
             log.exception("打开关于对话框失败")
             return False
 
+    @staticmethod
+    def _is_gnome_desktop(desktop: str) -> bool:
+        return any(name in desktop for name in ("gnome", "unity", "ubuntu", "pop"))
+
     def _apply_hotkey_setting(self, hotkey: str) -> Tuple[bool, str]:
-        """应用新快捷键：写配置 → (Cinnamon) 更新桌面绑定 → 立即重新注册。
+        """应用新快捷键：写配置 → 更新桌面绑定（Cinnamon/GNOME 系）→ 立即重新注册。
 
         返回 (是否成功, 反馈信息)，失败信息由对话框展示。
         """
@@ -216,8 +239,18 @@ class Daemon:
             if rc != 0:
                 de_msg = ("已保存配置，但写入桌面快捷键失败"
                           "（可重试，或运行 `clipv shortcut install`）")
+        elif self._is_gnome_desktop(desktop) and shutil.which("gsettings"):
+            try:
+                from .cli import _clipv_command, _shortcut_install_gnome
+                rc = _shortcut_install_gnome(normalized, _clipv_command())
+            except Exception:
+                log.exception("写入桌面快捷键失败")
+                rc = 1
+            if rc != 0:
+                de_msg = ("已保存配置，但写入桌面快捷键失败"
+                          "（可重试，或运行 `clipv shortcut install`）")
         elif not self.session.is_x11:
-            # Wayland 非 Cinnamon：无法程序化绑定桌面热键
+            # Wayland 其他桌面：无法程序化绑定桌面热键
             de_msg = (f"已保存快捷键 {normalized}，但当前桌面无法自动绑定；"
                       "请在系统设置中把 `clipv toggle` 绑定到该组合")
 
@@ -396,9 +429,15 @@ class Daemon:
             }}
         if cmd == "add":
             content = request.get("content", "")
+            kind = request.get("kind") or "text"
+            if kind not in ("text", "image"):
+                return {"ok": False, "error": f"未知条目类型：{kind}"}
+            if kind == "image" and not (
+                    isinstance(content, str) and os.path.isfile(content)):
+                return {"ok": False, "error": "图片文件不存在"}
             self.monitor.ingest_external(
                 content, source_app=request.get("source_app"),
-                source_class=request.get("source_class"))
+                source_class=request.get("source_class"), kind=kind)
             return {"ok": True}
         if cmd == "clear":
             if request.get("all"):
@@ -450,8 +489,7 @@ class Daemon:
         self.panel.refresh_theme()
         if self.panel.is_visible():
             self.panel.reload()
-        if self.x11 is not None:
-            self._grab_hotkey()
+        self._grab_hotkey()
         log.info("配置已重新加载")
 
     # ------------------------------------------------------------ 退出

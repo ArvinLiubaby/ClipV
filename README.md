@@ -52,6 +52,9 @@ sudo apt install ./clipv_2.1.0_all.deb    # 在 deb 所在目录执行；文件�
 系统依赖（`python3`、`python3-gi`、`gir1.2-gtk-3.0`、`python3-gi-cairo`、`python3-xlib`）
 由 apt 自动解析安装。卸载：`sudo apt remove clipv`（配置与历史数据保留）。
 
+Wayland 会话可选安装 `wl-clipboard`（`sudo apt install wl-clipboard`）用于剪贴板监听（文本 + 图片）；
+自动粘贴可选 `ydotool`（推荐）或 `wtype`。`clipv doctor` 会报告当前会话的实际能力与降级提示。
+
 ### 方式二：源码运行（开发）
 
 ```bash
@@ -96,7 +99,7 @@ clipv                     # 手动呼出面板
 | `clipv add [文本]` | 新增一条历史（无参数读 stdin），供脚本集成 |
 | `clipv clear [--all]` | 清空非固定历史；`--all` 含固定条目（二次确认） |
 | `clipv config show/set/get/reset` | 查看或修改配置 |
-| `clipv shortcut install/remove/edit` | 绑定/解绑/图形化设置全局快捷键 |
+| `clipv shortcut install/remove/edit` | 绑定/解绑/图形化设置全局快捷键（Cinnamon、GNOME 系支持自动配置与还原） |
 | `clipv about` | 打开关于对话框（版本 / 仓库地址 / 许可） |
 | `clipv autostart enable/disable` | 登录自启动（XDG autostart） |
 | `clipv daemon [--detached]` / `clipv stop` | 启动/停止守护进程 |
@@ -120,10 +123,12 @@ clipv                     # 手动呼出面板
 
 | 能力 | X11 | Wayland |
 | :--- | :--- | :--- |
-| 剪贴板监听 | ✅ | ✅ 需 `wl-paste`，否则降级提示 |
-| 全局热键 | ✅ 守护进程自主注册 | ⚠️ 需桌面环境绑定 `clipv toggle` |
+| 剪贴板监听 | ✅ 文本 + 图片（含来源应用/忽略列表） | ✅ 文本 + 图片，需 `wl-clipboard`（`wl-paste --watch`）且合成器支持 data-control；不可用时降级提示 |
+| 全局热键 | ✅ 守护进程自主注册 | ⚠️ 需桌面环境绑定 `clipv toggle`；`clipv shortcut install` 可自动配置 GNOME 系与 Cinnamon |
 | 自动粘贴 | ✅ 内置 XTest，无需外部工具 | ⚠️ 需 `ydotool` / `wtype` |
 | 来源应用识别 | ✅ | ❌ 显示"未知"（安全模型限制） |
+| 忽略 / 敏感内容 | ✅ `ignore.apps` 按来源应用忽略 | ⚠️ 仅跳过 KDE 标记的敏感剪贴板（密码管理器提示） |
+| 图片悬停预览 | ✅ | – 暂不启用（浮窗无法自定位且可能干扰焦点） |
 | 面板精确定位 | ✅ 鼠标所在显示器居中 | ⚠️ 由合成器决定 |
 
 `clipv doctor` 会报告当前会话的实际能力与降级建议。

@@ -122,6 +122,15 @@ def _hex_rgb(value: str) -> Tuple[float, float, float]:
             int(v[4:6], 16) / 255.0)
 
 
+def _is_wayland_backend() -> bool:
+    """当前 Gdk 显示后端是否 Wayland（Wayland 下窗口不能由应用自定位）。"""
+    try:
+        display = Gdk.Display.get_default()
+        return display is not None and "wayland" in type(display).__name__.lower()
+    except Exception:
+        return False
+
+
 def _rounded_rect(cr, x: float, y: float, w: float, h: float, r: float) -> None:
     r = min(r, w / 2, h / 2)
     cr.new_sub_path()
@@ -171,8 +180,11 @@ class ClipvPanel(Gtk.Window):
         self._search_debounce = 0
         self._search_changed_handler = 0
         self._destroyed = False
+        self._wayland = _is_wayland_backend()
         self._preview = preview_mod.ImagePreview()
         self._preview.set_colors(self.palette_.card_bg, self.palette_.border)
+        # Wayland 下浮窗（xdg_popup）无法自定位、可能干扰焦点，禁用悬停预览
+        self._preview.set_enabled(not self._wayland)
         self.connect("destroy", lambda *_: setattr(self, "_destroyed", True))
 
         self.set_title("ClipV")
@@ -806,6 +818,9 @@ class ClipvPanel(Gtk.Window):
         self._shown_at = time.monotonic()
 
     def _position_at_cursor(self) -> None:
+        if self._wayland:
+            # Wayland 不允许客户端设置窗口位置，面板位置由合成器决定
+            return
         try:
             display = Gdk.Display.get_default()
             if display is None:

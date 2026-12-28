@@ -5,7 +5,8 @@
   带超时 + INCR），源应用挂起不再冻结守护进程；图片 PNG 原始字节直存
   （免重编码），编码/转码全部在后台线程。读取器不可用时回退 GTK 同步路径；
 - Wayland：优先 `wl-paste --watch`（需合成器支持 data-control），
-  由子进程 `clipv _ingest` 经 IPC 回传内容；不可用时降级并上报。
+  选区变化时由子进程 `clipv _ingest` 采集（文本与图片，按 CLIPBOARD_TYPE
+  判定，sensitive 状态跳过）并经 IPC 回传；不可用时降级并上报。
 """
 from __future__ import annotations
 
@@ -405,7 +406,8 @@ class ClipboardMonitor:
             return
         self._watch_pid = pid
         GLib.child_watch_add(GLib.PRIORITY_DEFAULT, pid, self._on_watch_exit)
-        log.info("Wayland 剪贴板监听已启动（wl-paste --watch，pid=%d）", pid)
+        log.info("Wayland 剪贴板监听已启动（wl-paste --watch，文本+图片，pid=%d）",
+                 pid)
 
     def _on_watch_exit(self, pid: int, status: int) -> None:
         if self._stopping or pid != self._watch_pid:
@@ -440,7 +442,7 @@ class ClipboardMonitor:
                           source_app: Optional[str] = None,
                           source_class: Optional[str] = None,
                           kind: str = "text") -> None:
-        """外部内容（GTK 信号或 _ingest）统一去噪后上报。"""
+        """外部内容（GTK 信号、_ingest 或 IPC add）统一去噪后上报。"""
         if content is None:
             return
         if not content.strip():
@@ -448,7 +450,18 @@ class ClipboardMonitor:
         if self.is_self_write(content):
             log.debug("忽略自身写回内容（len=%d）", len(content))
             return
-        if kind != IMAGE_KIND:
+        if kind == IMAGE_KIND:
+            if not os.path.isfile(content):
+                log.debug("图片文件不存在，跳过记录：%s", content)
+                return
+            # Wayland ingest 等非工作线程路径：图片回写后 GDK 会重编码，
+            # 按像素指纹抑制自身写回产生的重复条目（抑制窗口内才执行）
+            if self._suppress_image_path:
+                if self._suppress_image_self_write(
+                        _Capture(IMAGE_KIND, content)) is None:
+                    log.debug("忽略自身写回的图片（像素指纹一致）")
+                    return
+        else:
             max_bytes = int(self.config.get("history.max_item_kb")) * 1024
             content = truncate_text(content, max_bytes)
 
@@ -472,10 +485,12 @@ class ClipboardMonitor:
             self._on_captured(content, source_app, source_class, kind)
 
     def ingest_external(self, content: str, source_app: Optional[str] = None,
-                        source_class: Optional[str] = None) -> None:
+                        source_class: Optional[str] = None,
+                        kind: str = "text") -> None:
         """由 `clipv _ingest` / `clipv add` 等外部入口触发。"""
         self._consider_capture(content, query_source=False,
-                               source_app=source_app, source_class=source_class)
+                               source_app=source_app, source_class=source_class,
+                               kind=kind)
 
 
 def set_clipboard(content: str) -> None:

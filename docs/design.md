@@ -25,7 +25,7 @@ ClipV 在后台运行，自动记录系统剪贴板内容。用户通过全局�
 | F-01 | 后台自动监听系统剪贴板变化 | 高 | X11 通过 Gtk.Clipboard owner-change 信号；Wayland 依赖合成器 data-control（见 §4.3） |
 | F-02 | 记录文本类型剪贴板内容 | 高 | 含富文本时提取纯文本 |
 | F-03 | 重复内容不累积：同一内容再次复制时**全局去重并置顶**（更新时间戳） | 中 | 修订：原"连续复制只留一条"升级为全局去重+置顶，与 Win+V 一致 |
-| F-04 | 支持忽略指定应用的复制内容 | 低 | 仅 X11 可识别来源应用；Wayland 下该项失效（见 F-62 降级） |
+| F-04 | 支持忽略指定应用的复制内容 | 低 | 仅 X11 可识别来源应用；Wayland 下 `ignore.apps` 失效，但 KDE 标记的敏感剪贴板（sensitive hint）会跳过（见 F-62 降级） |
 | F-05 | 预留图片、文件路径等类型扩展 | 低→**已落地（图片）** | 数据结构含 `kind` 字段；2.1 已实现 `image` 类型（F-06） |
 | F-06 | 记录图片类型剪贴板内容 **[2.1 新增]** | 高 | 截图工具/浏览器复制的图像数据，以及复制图片文件（`file://` 路径）的场景；图片以 PNG 存于 `~/.local/share/clipv/images`（内容哈希去重），选中后写回图片剪贴板 |
 
@@ -128,7 +128,7 @@ ClipV 在后台运行，自动记录系统剪贴板内容。用户通过全局�
 | 编号 | 功能 | 优先级 | 说明 |
 | :--- | :--- | :--- | :--- |
 | F-70 | 所有历史仅保存在本地，不联网 | 高 | 无任何网络代码 |
-| F-71 | 支持忽略密码管理器等敏感应用 | 中 | 默认忽略列表含常见密码管理器；仅 X11 生效 |
+| F-71 | 支持忽略密码管理器等敏感应用 | 中 | 默认忽略列表含常见密码管理器（仅 X11 按来源应用生效）；Wayland 下自动跳过 `CLIPBOARD_STATE=sensitive`（KDE 密码管理器提示） |
 | F-72 | 支持手动清空全部历史 | 高 | `clipv clear --all` 或面板内操作 |
 | F-73 | 历史数据文件仅当前用户可读写 | 中 | 目录 0700、数据文件 0600 |
 | F-74 | 日志不记录剪贴板内容 | 中 | 仅记录哈希前缀/长度 **[新增]** |
@@ -163,7 +163,7 @@ ClipV 在后台运行，自动记录系统剪贴板内容。用户通过全局�
 | 进程通信 | Unix Domain Socket（`$XDG_RUNTIME_DIR/clipv.sock`）+ 行式 JSON |
 | 存储 | SQLite（WAL），默认 `~/.local/share/clipv/history.db` |
 | X11 能力 | python-xlib：`XGrabKey` 全局热键、`_NET_ACTIVE_WINDOW` 来源应用与焦点校验/强制聚焦、XTest 模拟粘贴 |
-| 剪贴板 | GTK `Gtk.Clipboard` owner-change 信号（X11，仅作触发器）+ x11clip 异步选区读取（独立连接/超时/INCR）；Wayland 用 `wl-paste --watch`（文本），不可用则降级 |
+| 剪贴板 | X11：GTK `Gtk.Clipboard` owner-change 信号（仅作触发器）+ x11clip 异步选区读取（独立连接/超时/INCR）；Wayland：`wl-paste --watch python -m clipv _ingest`（文本 + 图片；按 `CLIPBOARD_TYPE` 判定 MIME、`CLIPBOARD_STATE` 跳过敏感/清空、`wlclip.py` 补读图片），不可用则降级 |
 | 通知 | `notify-send`（可选） |
 | 打包 | deb 纯 Python 源码包（Architecture: all），GUI 依赖走 apt 系统包 |
 
@@ -179,13 +179,23 @@ ClipV 在后台运行，自动记录系统剪贴板内容。用户通过全局�
 
 ### 4.3 平台能力矩阵
 
-| 能力 | X11 | Wayland（KDE/wlroots） | Wayland（GNOME 旧版） |
+| 能力 | X11 | Wayland（KDE/wlroots 等支持 data-control） | Wayland（GNOME 旧版/不支持 data-control） |
 | :--- | :--- | :--- | :--- |
-| 剪贴板监听 | ✅ Gtk.Clipboard owner-change | ✅ wl-paste --watch | ❌ 降级：建议 X11 会话或桌面扩展；`doctor` 提示 |
-| 全局热键 | ✅ 自主注册（冲突时提示） | ⚠️ 需 DE 绑定 `clipv toggle` | ⚠️ 同左 |
+| 剪贴板监听 | ✅ Gtk.Clipboard owner-change（文本 + 图片） | ✅ wl-paste --watch（文本 + 图片；`_ingest` 按 MIME 采集） | ❌ 降级：建议 X11 会话或桌面扩展；`doctor` 提示 |
+| 全局热键 | ✅ 自主注册（冲突时提示） | ⚠️ 需 DE 绑定 `clipv toggle`；GNOME 系/Cinnamon 可由 `shortcut install` 写入 gsettings | ⚠️ 同左 |
 | 来源应用 | ✅ | ❌ 显示"未知" | ❌ |
+| 忽略/敏感内容 | ✅ `ignore.apps` 按来源应用忽略 | ⚠️ 仅 KDE sensitive hint 跳过 | ⚠️ 同左 |
 | 自动粘贴 | ✅ XTest | ⚠️ 需 ydotool/wtype | ⚠️ 同左 |
-| 面板定位 | ✅ 精确居中所属显示器 | ⚠️ 合成器决定 | ⚠️ 同左 |
+| 图片悬停预览 | ✅ override-redirect 浮窗 | – 暂不启用（xdg_popup 无法自定位且可能干扰焦点） | – |
+| 面板定位 | ✅ 精确居中所属显示器 | ⚠️ 合成器决定（跳过 `move`） | ⚠️ 同左 |
+
+Wayland 采集路径说明：`wl-paste --watch` 在每次选区变化时把当前数据经 stdin 交给
+`_ingest`，并在环境变量中提供 `CLIPBOARD_TYPE`（MIME）与 `CLIPBOARD_STATE`
+（`data`/`sensitive`/`nil`）。`_ingest` 先跳过 `sensitive`/`nil`；图片按
+`image/png` 原始字节直存、其余格式解码转 PNG（`images.save_image_bytes`）；
+文本路径若选区同时提供图片（浏览器"复制图片"）则经 `wlclip.list_types/fetch`
+补读图片（与 X11 图片优先语义一致）；图片文件 URI（`text/uri-list`）转存为图片条目。
+Wayland 条目来源应用保持为空（UI 显示"未知"）；图片自写回抑制在 ingest 路径按像素指纹生效。
 
 ### 4.4 目录结构
 
@@ -214,6 +224,7 @@ ClipV/
 │   ├── images.py           # 图片仓库（PNG 落盘/去重/清理；顶层无 GUI 依赖）
 │   ├── clipboard.py        # 剪贴板监听（文本+图片；owner-change 触发 → 异步选区读取）
 │   ├── x11clip.py          # X11 选区异步读取（python-xlib，独立连接/超时/INCR）
+│   ├── wlclip.py           # Wayland 剪贴板辅助（wl-paste MIME 判定/按类型补读）
 │   ├── panel.py            # 历史面板 UI（GTK3 + Cairo + CSS）
 │   ├── hotkey_dialog.py    # 快捷键设置对话框（按键录制）
 │   ├── about_dialog.py     # 关于对话框（版本 / 仓库地址 / 许可）
@@ -364,3 +375,13 @@ packaging/build_deb.sh      # 产物：dist/clipv_<版本>_all.deb（含解包�
 | :--- | :--- | :--- |
 | 1 | 应用图标换新 | 保留磁盘图标族几何（48 网格、40×40 tile、rx9、阴影+顶部白高光、V 垂直居中），色板换为面板同源：深蓝绿纵向渐变底 + 顶部翠绿微光 + 翠绿 V（#30d078）+ 1px 细描边提升深色壁纸辨识度；docs/logo.png 同步 |
 | 2 | 计数角标胶囊 | 右下角「N 条」改为翠绿柔光胶囊：accent_soft 底 + accent_line 描边 + 翠绿圆点（6px）+ 翠绿 12px 半粗计数（参考图状态药丸样式） |
+
+### Wayland 支持增强（v2.3.2 之后，未发版）
+
+| # | 变更 | 说明 |
+| :--- | :--- | :--- |
+| 1 | Wayland 图片剪贴板 | `_ingest` 读取 wl-paste 注入的 `CLIPBOARD_TYPE`/`CLIPBOARD_STATE`：`image/png` 原始字节直存、其余图片格式解码转 PNG、`text/uri-list` 图片文件转存；文本路径下若选区同时提供图片则经 `wlclip.list_types/fetch` 补读图片（与 X11 图片优先一致）；`sensitive`/`nil` 状态跳过（KDE 密码管理器提示/剪贴板清空） |
+| 2 | GNOME 系快捷键自动配置 | `clipv shortcut install/remove` 支持 GNOME/Ubuntu/Pop/Unity：经 gsettings 写入 `org.gnome.settings-daemon.plugins.media-keys` 自定义快捷键（Wayland 下同样生效），原绑定备份可还原；快捷键设置对话框保存后同步更新 GNOME 绑定；`_gsettings_get` 兼容 `@as []` 等 GVariant 注解输出 |
+| 3 | 面板/预览 Wayland 适配 | 面板检测 Wayland 后端后跳过 `move`（位置由合成器决定）；Wayland 下禁用图片悬停预览浮窗（xdg_popup 无法自定位且可能干扰焦点），行内缩略图保留 |
+| 4 | 热键状态与诊断 | 守护进程在 Wayland 下上报 `hotkey_owner`: `de`（桌面已绑定）/`de-unbound`（未绑定）；`clipv doctor` 给出 GNOME/Cinnamon 自动绑定与手动绑定指引，并区分 wl-clipboard 未安装与 data-control 不支持两种降级原因 |
+| 5 | IPC 与存储校验 | IPC `add` 支持 `kind`（`text`/`image`），图片条目校验文件存在；`ClipboardMonitor._consider_capture` 的图片自写回像素指纹抑制覆盖 ingest 路径 |

@@ -18,6 +18,8 @@ log = logging.getLogger("clipv.images")
 IMAGE_KIND = "image"
 _IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif", ".tiff")
 _MAX_SOURCE_BYTES = 20 * 1024 * 1024  # 单个源图片文件转存上限
+_MAX_IMAGE_BYTES = 64 * 1024 * 1024   # 剪贴板图片字节流上限（Wayland 等）
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
 def images_dir() -> str:
@@ -120,6 +122,32 @@ def save_pixbuf_as_png(pixbuf) -> Optional[str]:
     if not raw:
         return None
     return _store_png_bytes(raw)
+
+
+def save_image_bytes(raw: bytes) -> Optional[str]:
+    """把任意图片格式的字节流存入图片目录（PNG 原始字节直存，其余转 PNG）。
+
+    用于 Wayland 剪贴板（wl-paste 按 MIME 提供图片字节流）。
+    解码失败/超限返回 None；PNG 路径无 GUI 依赖，其余格式延迟导入 GdkPixbuf。
+    """
+    if not raw or len(raw) > _MAX_IMAGE_BYTES:
+        return None
+    if raw.startswith(PNG_SIGNATURE):
+        return _store_png_bytes(raw)
+    try:
+        import gi
+        gi.require_version("GdkPixbuf", "2.0")
+        from gi.repository import GdkPixbuf
+        loader = GdkPixbuf.PixbufLoader()
+        loader.write(raw)
+        loader.close()
+        pixbuf = loader.get_pixbuf()
+    except Exception as exc:
+        log.debug("图片字节解码失败：%s", exc)
+        return None
+    if pixbuf is None:
+        return None
+    return save_pixbuf_as_png(pixbuf)
 
 
 def save_image_file(path: str) -> Optional[str]:

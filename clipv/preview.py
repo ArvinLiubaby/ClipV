@@ -79,6 +79,14 @@ class ImagePreview:
         self._cache_order = []
         self._card_bg = _CARD_BG
         self._card_border = _CARD_BORDER
+        self._enabled = True
+
+    # ------------------------------------------------------ 启用开关
+    def set_enabled(self, enabled: bool) -> None:
+        """Wayland 下关闭悬停预览（浮窗无法自定位且可能干扰焦点）。"""
+        self._enabled = enabled
+        if not enabled:
+            self.hide()
 
     # ------------------------------------------------------ 主题
     def set_colors(self, card_bg: str, border: str) -> None:
@@ -91,6 +99,8 @@ class ImagePreview:
     # ------------------------------------------------------ 触发接口
     def schedule(self, path: str) -> None:
         """悬停进入缩略图：延迟弹出（期间移开会被 cancel）。"""
+        if not self._enabled:
+            return
         self.cancel()
         self._pending = path
         self._timer_id = GLib.timeout_add(HOVER_DELAY_MS, self._on_delay_done)
@@ -118,6 +128,8 @@ class ImagePreview:
     # ------------------------------------------------------ 显示
     def show_for(self, path: str) -> bool:
         """立即显示指定图片的预览；加载失败返回 False（不弹窗）。"""
+        if not self._enabled:
+            return False
         pixbuf = self._load(path)
         if pixbuf is None:
             return False
