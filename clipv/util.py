@@ -48,8 +48,11 @@ def truncate_text(text: str, max_bytes: int) -> str:
     raw = text.encode("utf-8", errors="replace")
     if len(raw) <= max_bytes:
         return text
-    cut = raw[:max_bytes].decode("utf-8", errors="ignore")
-    return cut + "\n…[内容过长已截断]"
+    marker = "\n…[内容过长已截断]"
+    budget = max_bytes - len(marker.encode("utf-8"))
+    if budget < 0:
+        return raw[:max(0, max_bytes)].decode("utf-8", errors="ignore")
+    return raw[:budget].decode("utf-8", errors="ignore") + marker
 
 
 def preview_line(text: str, max_chars: int = 200) -> str:

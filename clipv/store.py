@@ -21,8 +21,8 @@ CREATE TABLE IF NOT EXISTS entries (
     source_app   TEXT,
     source_class TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_entries_captured ON entries(captured_at DESC);
-CREATE INDEX IF NOT EXISTS idx_entries_hash     ON entries(hash);
+CREATE INDEX IF NOT EXISTS idx_entries_order ON entries(pinned DESC, captured_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_entries_hash ON entries(hash);
 """
 
 
@@ -64,8 +64,12 @@ def _sql_match(kind: str, content: str, query: str) -> bool:
     在 SQL 侧对完整内容匹配，列表查询只需取回截断预览，
     避免把全部条目全文加载进内存。
     """
-    hay = "图片 image" if kind == "image" else content.casefold()
-    return query in hay
+    if kind == "image":
+        return query in "图片 image"
+    # 仅中文、数字等无大小写且已命中的内容不再构造第二份全文。
+    if query.islower():
+        return query in content.casefold()
+    return query in content or query in content.casefold()
 
 
 #: 列表预览取回的最大字符数（预览行 200 字符 + tooltip 800 字符足够）
@@ -76,7 +80,15 @@ class Store:
     def __init__(self, path: Optional[str] = None, max_items: int = 100):
         self.path = path or default_db_path()
         self.max_items = max_items
-        ensure_dir(os.path.dirname(self.path))
+        ensure_dir(os.path.dirname(os.path.abspath(self.path)))
+        # 在 SQLite 创建 WAL/SHM 之前限定权限，二者将继承主文件模式。
+        if self.path != ":memory:":
+            fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                if os.fstat(fd).st_mode & 0o077:
+                    os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
         self.conn = sqlite3.connect(self.path, timeout=3.0)
         self.conn.row_factory = sqlite3.Row
         self.conn.create_function("clipv_match", 3, _sql_match,
@@ -86,10 +98,10 @@ class Store:
         self.conn.execute("PRAGMA busy_timeout=3000")
         self.conn.executescript(_SCHEMA)
         self.conn.commit()
-        try:  # F-73：数据文件仅当前用户可读写
-            os.chmod(self.path, 0o600)
-        except OSError:
-            pass
+
+    def revision(self) -> Tuple[int, int]:
+        """本连接写入和其他连接提交都会使面板的预览缓存失效。"""
+        return self.conn.total_changes, self.conn.execute("PRAGMA data_version").fetchone()[0]
 
     # ------------------------------------------------------------ 写入
     def add(self, content: str, source_app: Optional[str] = None,
@@ -100,30 +112,41 @@ class Store:
         返回 (entry, action)，action 为 'created' 或 'promoted'。
         """
         digest = content_hash(content)
-        now = time.time()
+        # Python sqlite3 的默认隐式事务从第一次写入而非 SELECT 开始。
+        # 先拿写锁，避免 CLI 与守护进程同时把同一条目判为新内容。
         with self.conn:
+            if not self.conn.in_transaction:
+                self.conn.execute("BEGIN IMMEDIATE")
+            now = time.time()
             rows = self.conn.execute(
-                "SELECT pinned FROM entries WHERE hash = ?", (digest,)).fetchall()
-            pinned = any(bool(r["pinned"]) for r in rows)
+                "SELECT id, pinned FROM entries WHERE hash = ? AND kind = ?"
+                " ORDER BY pinned DESC, id DESC", (digest, kind)).fetchall()
             if rows:
-                self.conn.execute("DELETE FROM entries WHERE hash = ?", (digest,))
+                entry_id, pinned = rows[0]
+                # 不改 id：列表选择和固定状态不随重复复制丢失；兼容旧库重复行。
+                if len(rows) > 1:
+                    self.conn.executemany("DELETE FROM entries WHERE id = ?",
+                                          ((r[0],) for r in rows[1:]))
+                self.conn.execute(
+                    "UPDATE entries SET captured_at=?, source_app=?, source_class=?"
+                    " WHERE id=?", (now, source_app, source_class, entry_id))
                 action = "promoted"
             else:
+                cur = self.conn.execute(
+                    "INSERT INTO entries(kind, content, hash, captured_at,"
+                    " source_app, source_class) VALUES(?,?,?,?,?,?)",
+                    (kind, content, digest, now, source_app, source_class))
+                entry_id, pinned = cur.lastrowid, False
                 action = "created"
-            cur = self.conn.execute(
-                "INSERT INTO entries(kind, content, hash, pinned, captured_at,"
-                " source_app, source_class) VALUES(?,?,?,?,?,?,?)",
-                (kind, content, digest, 1 if pinned else 0, now,
-                 source_app, source_class))
-            entry_id = cur.lastrowid
             self._prune()
-        return self.get(entry_id), action  # type: ignore[return-value]
+        return Entry(entry_id, kind, content, bool(pinned), now, source_app, source_class), action
 
     def _prune(self) -> int:
         """仅清理非固定条目，保留最近 max_items 条（F-10/F-14）。"""
         cur = self.conn.execute(
-            "DELETE FROM entries WHERE pinned = 0 AND id NOT IN "
-            "(SELECT id FROM entries WHERE pinned = 0 ORDER BY captured_at DESC LIMIT ?)",
+            "DELETE FROM entries WHERE id IN "
+            "(SELECT id FROM entries WHERE pinned = 0 "
+            "ORDER BY captured_at DESC, id DESC LIMIT -1 OFFSET ?)",
             (self.max_items,))
         return cur.rowcount
 
@@ -132,8 +155,7 @@ class Store:
             cur = self.conn.execute(
                 "UPDATE entries SET pinned = ? WHERE id = ?",
                 (1 if pinned else 0, entry_id))
-        if cur.rowcount and not pinned:
-            with self.conn:
+            if cur.rowcount and not pinned:
                 self._prune()
         return bool(cur.rowcount)
 
@@ -158,30 +180,29 @@ class Store:
             "SELECT * FROM entries WHERE id = ?", (entry_id,)).fetchone()
         return Entry.from_row(row) if row else None
 
-    def list(self, query: Optional[str] = None) -> List[Entry]:
-        """固定组置顶 + 组内时间倒序，其余时间倒序（F-12 修订）。"""
-        rows = self.conn.execute(
-            "SELECT * FROM entries ORDER BY pinned DESC, captured_at DESC").fetchall()
-        entries = [Entry.from_row(r) for r in rows]
+    def list(self, query: Optional[str] = None, limit: int = 0) -> List[Entry]:
+        """按固定状态和时间倒序列出全文，限制条数在 SQL 侧生效。"""
+        return self._select(query, limit, previews=False)
+
+    def list_previews(self, query: Optional[str] = None, limit: int = 0) -> List[Entry]:
+        """只取文本预览，搜索仍匹配全文；图片路径必须完整，回贴用 get(id)。"""
+        return self._select(query, limit, previews=True)
+
+    def _select(self, query: Optional[str], limit: int, *, previews: bool) -> List[Entry]:
+        content = ("CASE WHEN kind='image' THEN content ELSE substr(content, 1, ?) END"
+                   if previews else "content")
+        params = [PREVIEW_CHARS] if previews else []
+        sql = (f"SELECT id, kind, {content} AS content, pinned, captured_at,"
+               " source_app, source_class FROM entries")
+        # 无关键词是展开面板的热路径，不能为每行解码和 casefold 正文。
         if query:
-            q = query.casefold()
-            entries = [e for e in entries if q in search_text(e)]
-        return entries
-
-    def list_previews(self, query: Optional[str] = None) -> List[Entry]:
-        """面板列表专用：搜索在 SQL 侧对全文匹配，取回的内容截断为预览。
-
-        匹配语义与 list(query=...) 完全一致；返回的 Entry.content 仅供
-        展示（预览行/tooltip），回贴等写操作必须用 get(id) 取全文。
-        """
-        q = (query or "").casefold()
-        rows = self.conn.execute(
-            "SELECT id, kind, substr(content, 1, ?) AS content, pinned,"
-            " captured_at, source_app, source_class FROM entries"
-            " WHERE clipv_match(kind, content, ?)"
-            " ORDER BY pinned DESC, captured_at DESC",
-            (PREVIEW_CHARS, q)).fetchall()
-        return [Entry.from_row(r) for r in rows]
+            sql += " WHERE clipv_match(kind, content, ?)"
+            params.append(query.casefold())
+        sql += " ORDER BY pinned DESC, captured_at DESC, id DESC"
+        if limit > 0:
+            sql += " LIMIT ?"
+            params.append(limit)
+        return [Entry.from_row(row) for row in self.conn.execute(sql, params)]
 
     def image_paths(self) -> List[str]:
         """全部图片条目的文件路径（供孤儿图片清理，不加载其他内容）。"""

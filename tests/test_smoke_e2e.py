@@ -28,6 +28,7 @@ try:
     import gi
 
     gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
     from gi.repository import Gdk, Gtk
 
     from clipv import ipc
@@ -237,6 +238,123 @@ class PanelSmokeTest(unittest.TestCase):
         self._press(Gdk.KEY_Return)
         self.assertEqual(self.got, [(long_text, True)])
 
+    def test_filters_combine_with_search_and_reset(self):
+        self.store.add("普通文字 ClipV")
+        link, _ = self.store.add("https://example.org/ClipV")
+        self.store.set_pinned(link.id, True)
+        self.store.add("/missing/thumbnail.png", kind="image")
+        self._show()
+        self.panel._tabs["link"].clicked()
+        self.assertEqual(self.panel._current_entry_id(), link.id)
+        self.assertEqual(self.panel.count_label.get_text(), "1 / 3 条")
+        self.panel.search.set_text("clipv")
+        self.panel._handle_key(Gdk.KEY_2, Gdk.ModifierType.MOD1_MASK)
+        self.assertEqual(self._row_count(), 1)
+        self.assertEqual(self.panel._filtered[0].content, "普通文字 ClipV")
+        self.panel._tabs["image"].clicked()
+        self.assertEqual(self.panel.stack.get_visible_child_name(), "empty")
+        self.panel.reset_button.clicked()
+        self.assertEqual(self.panel.search.get_text(), "")
+        self.assertEqual(self.panel._filter, "all")
+        self.assertEqual(self.panel.count_label.get_text(), "3 条")
+        self.panel._tabs["pinned"].clicked()
+        self.assertEqual([e.id for e in self.panel._filtered], [link.id])
+        self.assertEqual(sum(b.get_active() for b in self.panel._tabs.values()), 1)
+
+    def test_confirm_before_debounce_uses_fresh_match_and_complete_value(self):
+        target = ("测试 " * 800) + "Straße <end> & done"
+        self.store.add(target)
+        self.store.add("newer but irrelevant")
+        self._show()
+        self.panel.search.set_text("STRASSE")
+        self.panel._handle_key(Gdk.KEY_Return, 0)
+        self.assertEqual(self.got, [(target, True)])
+        self.assertEqual(self.panel._search_debounce, 0)
+        row = self.panel.listbox.get_selected_row()
+        self.assertIn("Straße <end> & done", row.clipv_preview_label.get_text())
+        self.assertIn("&lt;end&gt;", row.clipv_preview_label.get_label())
+
+    def test_empty_query_result_never_deletes_previous_selection(self):
+        self.store.add("keep me")
+        self._show()
+        self.panel.search.set_text("not found")
+        self.panel._handle_key(Gdk.KEY_Delete, 0)
+        self.panel._handle_key(Gdk.KEY_Return, 0)
+        self.assertEqual(self.store.stats(), (1, 0))
+        self.assertFalse(self.got)
+        self.assertTrue(self.panel.is_visible())
+
+    def test_new_clear_confirmation_after_hide_or_filter_change(self):
+        self.store.add("keep")
+        self._show()
+        self.panel.clear_button.clicked()
+        self.panel.hide_panel()
+        self.panel.show_at_cursor()
+        self.panel.clear_button.clicked()
+        self.assertEqual(self.store.stats()[0], 1)
+        self.panel._tabs["text"].clicked()
+        self.panel.clear_button.clicked()
+        self.panel._request_clear("key")
+        self.assertEqual(self.store.stats()[0], 1)
+        self.panel._request_clear("key")
+        self.assertEqual(self.store.stats()[0], 0)
+
+    def test_windowed_list_navigation_pinning_and_external_writes(self):
+        from clipv.panel import WINDOW_ROWS
+        self.store.max_items = 1100
+        for i in range(1000):
+            self.store.add(f"entry {i}")
+        self._show()
+        self.assertLessEqual(self._row_count(), WINDOW_ROWS)
+        self.panel._handle_key(Gdk.KEY_End, 0)
+        _pump(0.07)
+        row = self.panel.listbox.get_selected_row()
+        self.assertEqual(row.clipv_data.entry.content, "entry 0")
+        self.assertLess(row.translate_coordinates(self.panel, 0, 0)[1], 780)
+        self.panel._handle_key(Gdk.KEY_p, Gdk.ModifierType.CONTROL_MASK)
+        self.assertEqual(self.panel._selected, 0)
+        self.assertEqual(self.panel.listbox.get_selected_row().clipv_data.entry.content, "entry 0")
+        self.panel._adjustment.set_value(72 * 500)
+        _pump(0.06)
+        self.assertTrue(470 < self.panel._window_start <= 500)
+        self.assertLessEqual(self._row_count(), WINDOW_ROWS + 1)
+        self.panel._handle_key(Gdk.KEY_Home, 0)
+        self.assertEqual(self.panel._selected, 0)
+        self.assertEqual(self.panel._adjustment.get_value(), 0)
+        self.panel.hide_panel()
+        other = Store(self.store.path, max_items=1100)
+        try:
+            other.add("other process")
+        finally:
+            other.close()
+        self.panel.show_at_cursor()
+        self.assertEqual(self.panel._filtered[1].content, "other process")
+
+    def test_theme_action_persists_and_copy_button_does_not_paste(self):
+        self.store.add("copy only")
+        self._show()
+        self.panel.theme_button.clicked()
+        self.assertEqual(self.panel.theme, "dark")
+        self.assertEqual(Config.load(self.config.path).get("ui.theme"), "dark")
+        self.panel.theme_button.clicked()
+        self.assertEqual(self.panel.theme, "light")
+        row = self.panel.listbox.get_selected_row()
+        row.clipv_copy.clicked()
+        self.assertEqual(self.got, [("copy only", False)])
+        self.assertFalse(self.panel.is_visible())
+
+    def test_destroy_cancels_worker_and_timeouts(self):
+        self.store.add("/missing/example.png", kind="image")
+        self._show()
+        self.panel._show_toast("test")
+        self.panel.search.set_text("query")
+        worker = self.panel._thumb_worker
+        self.panel.destroy()
+        worker.join(timeout=1)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(self.panel._search_debounce, 0)
+        self.assertEqual(self.panel._footer_source, 0)
+
     def test_transient_focus_out_keeps_panel(self):
         try:
             gi.require_version("GdkX11", "3.0")
@@ -272,6 +390,39 @@ class PanelSmokeTest(unittest.TestCase):
         _pump()
         self.assertFalse(self.panel.is_visible())
         other.destroy()
+
+
+@unittest.skipUnless(_HAS_GTK, "需要 GTK3")
+class PasteTargetTest(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import Mock
+        from clipv.daemon import Daemon
+        self.d = object.__new__(Daemon)
+        self.d._shutting_down = False
+        self.d.panel = Mock()
+        self.d.panel.is_visible.return_value = False
+        self.d.session = Mock(is_x11=True)
+        self.d._target_wid = 7
+        self.d.x11 = Mock()
+        self.d._inject_ctrl_v = Mock()
+        self.d._paste_cancelled = Mock()
+
+    def test_changed_target_does_not_receive_input(self):
+        self.d.x11.active_window.return_value = 9
+        self.d._do_paste_oneshot()
+        self.d.x11.activate_window.assert_not_called()
+        self.d._inject_oneshot()
+        self.d._inject_ctrl_v.assert_not_called()
+        self.assertEqual(self.d._paste_cancelled.call_count, 2)
+
+    def test_reopening_panel_cancels_old_paste(self):
+        self.d.panel.is_visible.return_value = True
+        self.d._inject_oneshot()
+        self.d._inject_ctrl_v.assert_not_called()
+        self.d.panel.is_visible.return_value = False
+        self.d.x11.active_window.return_value = 7
+        self.d._inject_oneshot()
+        self.d._inject_ctrl_v.assert_called_once()
 
 
 @unittest.skipUnless(_HAS_GTK and _HAS_DISPLAY, "需要 GTK3 与图形会话（DISPLAY）")

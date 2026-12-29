@@ -30,15 +30,15 @@ if [ -z "$VERSION" ]; then
     exit 1
 fi
 ARCH="all"   # 纯 Python 源码包，与 CPU 架构无关
-BUILD_DIR="${TMPDIR:-/tmp}/clipv-deb-build"   # 必须在原生文件系统（见头部说明）
+BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/clipv-deb.XXXXXXXX")"
+trap 'rm -r -- "$BUILD_DIR"' EXIT
 ROOT="$BUILD_DIR/root"
 DIST_DIR="$PROJECT_DIR/dist"
 DEB_FILE="$DIST_DIR/${PKG_NAME}_${VERSION}_${ARCH}.deb"
 
 # ---- [1/5] 目录准备 ----------------------------------------------------------
 echo "==> [1/5] 准备构建目录"
-rm -rf "$BUILD_DIR"
-mkdir -p "$ROOT/usr/lib/python3/dist-packages" \
+mkdir -p "$ROOT/usr/lib/python3/dist-packages/clipv" \
          "$ROOT/usr/bin" \
          "$ROOT/usr/share/applications" \
          "$ROOT/usr/share/icons/hicolor/scalable/apps" \
@@ -47,10 +47,7 @@ mkdir -p "$DIST_DIR"
 
 # ---- [2/5] 安装 Python 包源码 -------------------------------------------------
 echo "==> [2/5] 拷贝 Python 源码到 dist-packages"
-cp -r "$PROJECT_DIR/clipv" "$ROOT/usr/lib/python3/dist-packages/clipv"
-find "$ROOT/usr/lib/python3/dist-packages/clipv" \
-    -name "__pycache__" -type d -prune -exec rm -rf {} + 2>/dev/null || true
-find "$ROOT/usr/lib/python3/dist-packages/clipv" -name "*.pyc" -delete 2>/dev/null || true
+install -m 644 "$PROJECT_DIR"/clipv/*.py "$ROOT/usr/lib/python3/dist-packages/clipv/"
 
 # ---- [3/5] 入口、图标与桌面集成 ----------------------------------------------
 echo "==> [3/5] 生成启动器、安装图标与桌面文件"
@@ -116,6 +113,8 @@ chmod 644 "$ROOT/usr/share/doc/$PKG_NAME/LICENSE"
 {
     echo "$PKG_NAME ($VERSION) unstable; urgency=low"
     echo
+    echo "  * 2.4.0：原生明暗主题与分类筛选、视口渲染、长文本搜索和回贴防误触；"
+    echo "    Wayland 文本与图片、GNOME 快捷键；加强配置、图片文件和 IPC 可靠性。"
     echo "  * 2.3.2：Logo 与角标同源风格——图标改为深蓝绿渐变底 + 顶部翠绿"
     echo "    微光 + 翠绿 V（保留 48 网格族几何/尺寸）；计数字段角标改为翠绿"
     echo "    柔光胶囊（圆点 + 计数，仿参考图状态药丸）。"
@@ -158,9 +157,9 @@ Version: $VERSION
 Architecture: $ARCH
 Maintainer: arvin <arvin@localhost>
 Installed-Size: $INSTALLED_KB
-Depends: python3, python3-gi, gir1.2-gtk-3.0, python3-gi-cairo, python3-xlib
+Depends: python3 (>= 3.9), python3-gi, gir1.2-gtk-3.0, python3-gi-cairo, python3-xlib
 Recommends: libnotify-bin
-Suggests: wl-clipboard
+Suggests: wl-clipboard, wtype, ydotool
 Section: utils
 Priority: optional
 Description: 类似 Windows Win+V 的 Linux 剪贴板历史工具（GTK3 原生）
@@ -185,7 +184,8 @@ if [ "$1" = "configure" ]; then
     echo "ClipV 安装完成。建议依次执行："
     echo "  clipv doctor            # 环境与能力诊断"
     echo "  clipv autostart enable  # 登录自启动"
-    echo "  clipv shortcut install  # 绑定 Super+V（Cinnamon 下自动生效）"
+    echo "  clipv shortcut install  # 按需配置 Cinnamon / GNOME 的呼出快捷键"
+    echo "Wayland 后台采集需安装 wl-clipboard，且合成器支持 data-control。"
     echo "之后按 Super+V 即可呼出剪贴板历史面板。"
 fi
 exit 0
@@ -203,27 +203,35 @@ exit 0
 POST
 chmod 755 "$ROOT/DEBIAN/postrm"
 
-dpkg-deb --build --root-owner-group -Zzstd "$ROOT" "$DEB_FILE" >/dev/null
+dpkg-deb --build --root-owner-group -Zzstd "$ROOT" "$BUILD_DIR/clipv.deb" >/dev/null
 
 # ---- 验证 --------------------------------------------------------------------
 echo "==> 验证打包产物"
 CHECK_DIR="$BUILD_DIR/check"
-rm -rf "$CHECK_DIR" && mkdir -p "$CHECK_DIR"
-dpkg-deb -x "$DEB_FILE" "$CHECK_DIR"
+mkdir -p "$CHECK_DIR"
+dpkg-deb -x "$BUILD_DIR/clipv.deb" "$CHECK_DIR"
 C_SITE="$CHECK_DIR/usr/lib/python3/dist-packages"
 echo "     入口 shebang: $(head -1 "$CHECK_DIR/usr/bin/clipv")"
-PYTHONPATH="$C_SITE" /usr/bin/python3 -m clipv version \
-    || { echo "错误：解包运行失败" >&2; exit 1; }
-PYTHONPATH="$C_SITE" /usr/bin/python3 -c "
-import clipv.panel, clipv.clipboard, clipv.daemon
-print('     模块导入冒烟 OK（panel/clipboard/daemon）')" \
-    || { echo "错误：模块导入失败" >&2; exit 1; }
+# 避免 Python 优先从当前工作区导入源码，把缺失模块误判为通过。
+(
+    cd "$CHECK_DIR"
+    export PYTHONPATH="$C_SITE" PYTHONNOUSERSITE=1
+    /usr/bin/python3 -m clipv version
+    /usr/bin/python3 - "$C_SITE" "$VERSION" <<'PY'
+from pathlib import Path
+import sys
+import clipv, clipv.appearance, clipv.panel, clipv.clipboard, clipv.daemon, clipv.wlclip
+assert Path(clipv.__file__).resolve().parents[1] == Path(sys.argv[1]).resolve()
+assert clipv.__version__ == sys.argv[2], "打包版本与源码版本不一致"
+print("     解包路径、版本和应用模块导入 OK")
+PY
+)
 /usr/bin/python3 -c "
 import xml.etree.ElementTree as ET
 ET.parse('$CHECK_DIR/usr/share/icons/hicolor/scalable/apps/clipv.svg')
 print('     品牌图标 SVG 解析 OK（hicolor/scalable/apps/clipv.svg）')" \
     || { echo "错误：图标文件缺失或不是有效 SVG" >&2; exit 1; }
-rm -rf "$CHECK_DIR"
+install -m 644 "$BUILD_DIR/clipv.deb" "$DEB_FILE"
 
 echo
 echo "==> 完成：$DEB_FILE"

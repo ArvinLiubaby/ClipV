@@ -45,6 +45,19 @@ class DeBindsToggleTest(unittest.TestCase):
     def test_empty_custom_list(self):
         self.assertFalse(self._detect(custom_list=()))
 
+    def test_function_key_name_and_exact_match(self):
+        self.assertEqual(cli._hotkey_to_gsettings("Ctrl+F1"), "<Ctrl>F1")
+        self.assertFalse(cli._binding_matches("<Ctrl>F12", "<Ctrl>F1"))
+
+    def test_no_overwriting_another_custom_command(self):
+        table = {(SCHEMA, "custom-list"): ["custom0"],
+                 (CUSTOM0, "command"): "other-tool toggle",
+                 (CUSTOM0, "binding"): ["<Super>v"]}
+        with mock.patch.object(cli, "_gsettings_get", side_effect=lambda s, k: table[(s, k)]), \
+                mock.patch.object(cli, "_gsettings_set") as write:
+            self.assertEqual(cli._shortcut_install_cinnamon("Super+V", "clipv"), 1)
+            write.assert_not_called()
+
     def test_non_cinnamon_desktop_skipped(self):
         self.assertFalse(self._detect(desktop="X-GNOME"))
 
@@ -91,8 +104,7 @@ class ShortcutInstallReloadTest(unittest.TestCase):
                 mock.patch.object(cli, "_gsettings_set", return_value=True), \
                 mock.patch.object(cli, "_reload_cinnamon_customs",
                                   return_value=True) as reload_mock, \
-                mock.patch.object(cli, "_STATE_KEYS_BACKUP", "/tmp/x.json"), \
-                mock.patch("builtins.open", mock.mock_open()):
+                mock.patch.object(cli, "_save_shortcut_backup", return_value=True):
             rc = cli._shortcut_install_cinnamon("Super+V", "/x/.venv/bin/clipv")
         self.assertEqual(rc, 0)
         reload_mock.assert_called_once()

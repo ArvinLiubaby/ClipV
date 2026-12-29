@@ -5,7 +5,7 @@ import copy
 import json
 import os
 import re
-import time
+import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
 VALID_THEMES = ("auto", "dark", "light")
@@ -84,11 +84,16 @@ def socket_path() -> str:
 
 
 def ensure_dir(path: str, mode: int = 0o700) -> None:
-    os.makedirs(path, exist_ok=True)
-    try:
-        os.chmod(path, mode)  # F-73：目录仅当前用户可访问
-    except OSError:
-        pass
+    if not path:  # 相对文件名没有目录部分
+        return
+    path = os.fspath(path)
+    images = os.path.join(data_dir(), "images")
+    if path == images:
+        ensure_dir(data_dir())
+    os.makedirs(path, mode=mode, exist_ok=True)
+    # 仅收紧应用私有目录；自定义数据库父目录、autostart 等可能由别的程序共用。
+    if path in (config_dir(), data_dir(), state_dir(), images) and not os.path.islink(path):
+        os.chmod(path, mode, follow_symlinks=False)
 
 
 # ---------------------------------------------------------------- 快捷键
@@ -133,67 +138,72 @@ class ConfigError(Exception):
     pass
 
 
-def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
-    result = copy.deepcopy(base)
-    for key, value in override.items():
-        if key in result and isinstance(result[key], dict) and isinstance(value, dict):
-            result[key] = _deep_merge(result[key], value)
-        else:
-            result[key] = value
-    return result
+_INT_RANGES = {
+    "history.max_items": (1, 10000),
+    "history.max_item_kb": (1, 10240),
+    "paste.delay_ms": (0, 3000),
+    "daemon.poll_interval_ms": (100, 5000),
+}
+_INVALID_TEXT = re.compile(r"[\x00\ud800-\udfff]")
+
+
+def _valid_text(value: Any) -> bool:
+    return isinstance(value, str) and not _INVALID_TEXT.search(value)
 
 
 def _validate_value(key: str, value: Any) -> Any:
     """按键校验并归一化取值，失败抛 ConfigError。"""
+    if not isinstance(key, str):
+        raise ConfigError("配置项名称必须是字符串")
     if key == "hotkey.toggle":
-        if not isinstance(value, str):
-            raise ConfigError("hotkey.toggle 必须是字符串")
+        if not _valid_text(value):
+            raise ConfigError("hotkey.toggle 必须是有效字符串")
         try:
             mods, main = parse_hotkey(value)
         except ValueError as exc:
             raise ConfigError(str(exc)) from exc
         return format_hotkey(mods, main)
-    if key == "history.max_items":
-        value = int(value)
-        if not 1 <= value <= 10000:
-            raise ConfigError("history.max_items 应在 1-10000 之间")
-        return value
-    if key == "history.max_item_kb":
-        value = int(value)
-        if not 1 <= value <= 10240:
-            raise ConfigError("history.max_item_kb 应在 1-10240 之间")
+    if key in _INT_RANGES:
+        low, high = _INT_RANGES[key]
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
+        if isinstance(value, str):
+            try:
+                value = int(value)
+            except ValueError as exc:
+                raise ConfigError(f"{key} 必须是整数") from exc
+        if type(value) is not int or not low <= value <= high:
+            raise ConfigError(f"{key} 应为 {low}-{high} 之间的整数")
         return value
     if key == "paste.auto_paste":
-        return bool(value)
-    if key == "paste.delay_ms":
-        value = int(value)
-        if not 0 <= value <= 3000:
-            raise ConfigError("paste.delay_ms 应在 0-3000 之间")
-        return value
+        if isinstance(value, (bool, int)) and value in (0, 1):
+            return bool(value)
+        if isinstance(value, str):
+            value = value.strip().lower()
+            if value in ("false", "0", "no", "off"):
+                return False
+            if value in ("true", "1", "yes", "on"):
+                return True
+        raise ConfigError("paste.auto_paste 应为 true 或 false")
     if key == "ignore.apps":
         if isinstance(value, str):
             value = [s for s in re.split(r"[,\s]+", value) if s]
-        if not isinstance(value, list) or not all(isinstance(s, str) for s in value):
+        if not isinstance(value, list) or not all(_valid_text(s) for s in value):
             raise ConfigError("ignore.apps 应为字符串列表")
         return [s.strip().lower() for s in value if s.strip()]
     if key == "storage.path":
-        if not isinstance(value, str):
-            raise ConfigError("storage.path 必须是字符串")
+        if not _valid_text(value):
+            raise ConfigError("storage.path 必须是有效字符串")
         return os.path.expanduser(value.strip())
     if key == "ui.theme":
         if value not in VALID_THEMES:
             raise ConfigError(f"ui.theme 应为 {'/'.join(VALID_THEMES)} 之一")
         return value
-    if key == "daemon.poll_interval_ms":
-        value = int(value)
-        if not 100 <= value <= 5000:
-            raise ConfigError("daemon.poll_interval_ms 应在 100-5000 之间")
-        return value
     raise ConfigError(f"未知配置项：{key}")
 
 
 class Config:
-    """运行期配置对象；changed 记录最近一次加载的文件 mtime，用于热重载。"""
+    """运行期配置对象；loaded_mtime 记录最近一次读取的文件修改时间。"""
 
     def __init__(self, path: Optional[str] = None, data: Optional[Dict[str, Any]] = None):
         self.path = path or config_path()
@@ -219,29 +229,45 @@ class Config:
     def load(cls, path: Optional[str] = None) -> "Config":
         """读取配置文件；文件不存在时用默认值并自动落盘一份。"""
         cfg = cls(path=path)
-        file_path = cfg.path
         try:
-            with open(file_path, "r", encoding="utf-8") as fh:
+            cfg._read()
+        except FileNotFoundError:
+            try:
+                cfg.save()
+            except OSError as exc:
+                cfg.load_error = f"无法创建默认配置：{exc}"
+        return cfg
+
+    def _read(self) -> None:
+        try:
+            with open(self.path, "r", encoding="utf-8") as fh:
+                self.loaded_mtime = os.fstat(fh.fileno()).st_mtime
                 raw = json.load(fh)
             if not isinstance(raw, dict):
                 raise ValueError("配置根节点必须是对象")
-            merged = _deep_merge(DEFAULTS, raw)
-            for key in _all_keys(DEFAULTS):
-                try:
-                    value = _get_node(merged, key)
-                    _set_node(merged, key, _validate_value(key, value))
-                except (ConfigError, ValueError) as exc:
-                    cfg.load_error = f"{key}: {exc}"
-            cfg.data = merged
         except FileNotFoundError:
-            cfg.save()
-        except (OSError, ValueError) as exc:
-            cfg.load_error = f"配置读取失败，已回退默认值：{exc}"
-        try:
-            cfg.loaded_mtime = os.path.getmtime(file_path)
-        except OSError:
-            cfg.loaded_mtime = 0.0
-        return cfg
+            raise
+        except (OSError, ValueError, RecursionError) as exc:
+            self.load_error = f"配置读取失败：{exc}"
+            return
+
+        # 保留扩展字段；仅用已通过校验的值覆盖各项默认值。
+        errors = []
+        for section, defaults in DEFAULTS.items():
+            values = raw.get(section, {})
+            if not isinstance(values, dict):
+                errors.append(f"{section} 必须是对象")
+                values = {}
+            for name, default in defaults.items():
+                key = f"{section}.{name}"
+                try:
+                    values[name] = _validate_value(key, values.get(name, default))
+                except ConfigError as exc:
+                    errors.append(f"{key}: {exc}")
+                    values[name] = copy.deepcopy(default)
+            raw[section] = values
+        self.data = raw
+        self.load_error = "；".join(errors)
 
     def reload_if_changed(self) -> bool:
         """文件被外部修改时重新加载。返回是否发生重载。"""
@@ -249,53 +275,51 @@ class Config:
             mtime = os.path.getmtime(self.path)
         except OSError:
             return False
-        if mtime <= self.loaded_mtime:
+        if mtime == self.loaded_mtime:
             return False
-        fresh = Config.load(self.path)
-        self.data = fresh.data
+        fresh = Config(self.path)
+        try:
+            fresh._read()
+        except FileNotFoundError:  # 文件正被替换，不自动写入默认配置
+            return False
         self.loaded_mtime = fresh.loaded_mtime
         self.load_error = fresh.load_error
+        if fresh.load_error:
+            return False
+        self.data = fresh.data
         return True
 
     def save(self) -> None:
-        ensure_dir(os.path.dirname(self.path))
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(self.data, fh, ensure_ascii=False, indent=2)
-            fh.write("\n")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, self.path)
+        directory = os.path.dirname(self.path) or "."
+        ensure_dir(directory)
+        tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory,
+                                          prefix=".clipv-", delete=False)
+        try:
+            with tmp:
+                json.dump(self.data, tmp, ensure_ascii=False, indent=2)
+                tmp.write("\n")
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                mtime = os.fstat(tmp.fileno()).st_mtime
+            os.replace(tmp.name, self.path)
+        except BaseException:
+            try:
+                os.unlink(tmp.name)
+            except FileNotFoundError:
+                pass
+            raise
+        self.loaded_mtime = mtime
+        self.load_error = ""
 
     def set(self, key: str, value: Any) -> Any:
         """校验并写入配置项（点号键），随后原子保存。返回归一化后的值。"""
         normalized = _validate_value(key, value)
-        _set_node(self.data, key, normalized)
-        self.save()
-        self.loaded_mtime = time.time()
+        section, name = key.split(".")
+        previous = self.data
+        self.data = {**previous, section: {**previous.get(section, {}), name: normalized}}
+        try:
+            self.save()
+        except BaseException:
+            self.data = previous
+            raise
         return normalized
-
-
-def _all_keys(tree: Dict[str, Any], prefix: str = "") -> List[str]:
-    keys: List[str] = []
-    for key, value in tree.items():
-        full = f"{prefix}.{key}" if prefix else key
-        if isinstance(value, dict):
-            keys.extend(_all_keys(value, full))
-        else:
-            keys.append(full)
-    return keys
-
-
-def _get_node(tree: Dict[str, Any], key: str) -> Any:
-    node: Any = tree
-    for part in key.split("."):
-        node = node[part]
-    return node
-
-
-def _set_node(tree: Dict[str, Any], key: str, value: Any) -> None:
-    parts = key.split(".")
-    node = tree
-    for part in parts[:-1]:
-        node = node.setdefault(part, {})
-    node[parts[-1]] = value

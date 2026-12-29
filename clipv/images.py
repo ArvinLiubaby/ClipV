@@ -8,6 +8,9 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
+import tempfile
+import time
 from typing import Optional, Tuple
 from urllib.parse import unquote, urlparse
 
@@ -90,15 +93,27 @@ def _store_png_bytes(raw: bytes) -> Optional[str]:
     directory = images_dir()
     ensure_dir(directory)
     path = os.path.join(directory, f"{digest}.png")
-    if os.path.exists(path):
-        return path
+    tmp = None
     try:
-        with open(path, "wb") as fh:
+        if os.path.isfile(path) and not os.path.islink(path) and os.path.getsize(path) == len(raw):
+            # 下一次 GC 可能恰好发生在写文件与 IPC 入库之间。
+            os.utime(path, follow_symlinks=False)
+            return path
+        # 同目录原子替换，不让读取线程看到半张图片或错误的权限。
+        with tempfile.NamedTemporaryFile(dir=directory, prefix=".capture-", delete=False) as fh:
+            tmp = fh.name
             fh.write(raw)
-        os.chmod(path, 0o600)
+        os.replace(tmp, path)
+        tmp = None
     except OSError as exc:
         log.warning("写入图片失败：%s", exc)
         return None
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
     log.debug("图片已存储（%d 字节）：%s", len(raw), path)
     return path
 
@@ -108,7 +123,7 @@ def save_png_bytes(raw: bytes) -> Optional[str]:
 
     非 PNG 签名或写入失败返回 None。
     """
-    if not raw or len(raw) < 8 or raw[:8] != b"\x89PNG\r\n\x1a\n":
+    if not raw or len(raw) > _MAX_IMAGE_BYTES or not raw.startswith(PNG_SIGNATURE):
         return None
     return _store_png_bytes(raw)
 
@@ -186,7 +201,7 @@ def load_pixbuf(path: str, max_edge: int = 0):
         return None
 
 
-def gc_orphan_images(store) -> int:
+def gc_orphan_images(store, *, grace_seconds: float = 0) -> int:
     """删除图片目录中不再被任何历史条目引用的 PNG 文件。
 
     参数 store 为 Store 实例（鸭子类型，仅需 .image_paths()）。
@@ -195,24 +210,22 @@ def gc_orphan_images(store) -> int:
     directory = images_dir()
     if not os.path.isdir(directory):
         return 0
-    referenced = set()
-    for path in store.image_paths():
-        try:
-            referenced.add(os.path.realpath(path))
-        except OSError:
-            pass
+    cutoff = time.time() - grace_seconds
+    referenced = {os.path.abspath(path) for path in store.image_paths()}
     removed = 0
-    for name in os.listdir(directory):
-        if not name.endswith(".png"):
-            continue
-        full = os.path.join(directory, name)
-        if os.path.realpath(full) in referenced:
-            continue
-        try:
-            os.unlink(full)
-            removed += 1
-        except OSError:
-            pass
+    with os.scandir(directory) as files:
+        for item in files:
+            if item.path in referenced or not re.fullmatch(r"[0-9a-f]{64}\.png", item.name):
+                continue
+            try:
+                if not item.is_file(follow_symlinks=False):
+                    continue
+                if grace_seconds and item.stat(follow_symlinks=False).st_mtime >= cutoff:
+                    continue
+                os.unlink(item.path)
+                removed += 1
+            except OSError:
+                pass
     if removed:
         log.info("已清理 %d 个未引用的图片文件", removed)
     return removed

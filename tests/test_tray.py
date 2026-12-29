@@ -89,6 +89,19 @@ class TrayIconTest(unittest.TestCase):
             self.assertNotEqual(tray.backend, "appindicator")
             tray.destroy()
 
+    def test_wayland_without_watcher_avoids_status_icon(self):
+        display = type("WaylandDisplay", (), {})()
+        with mock.patch.object(tray_mod.Gdk.Display, "get_default", return_value=display), \
+                mock.patch.object(tray_mod.Gio, "bus_watch_name", return_value=8), \
+                mock.patch.object(tray_mod.Gio, "bus_unwatch_name") as unwatch, \
+                mock.patch.object(tray_mod.TrayIcon, "_try_status_icon") as legacy:
+            tray = tray_mod.create_tray(lambda: None, lambda: None)
+            self.assertIsNotNone(tray)
+            self.assertEqual(tray.backend, "none")
+            tray.destroy()
+            unwatch.assert_called_once_with(8)
+            legacy.assert_not_called()
+
     def test_create_tray_never_raises(self):
         with mock.patch.object(tray_mod.TrayIcon, "build",
                                side_effect=RuntimeError("boom")):

@@ -153,7 +153,7 @@ class ClipboardReader:
         if reply.format == 32:
             return [int(v) for v in value]
         try:
-            return bytes(value)
+            return bytes(value) if len(value) <= self.max_bytes else None
         except TypeError:
             return None
 
@@ -206,7 +206,9 @@ class ClipboardReader:
         total = 0
         deadline = time.monotonic() + self.total_timeout
         while True:
-            if not self._wait_property_new(prop_atom, self.chunk_timeout):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self._wait_property_new(
+                    prop_atom, min(remaining, self.chunk_timeout)):
                 log.debug("INCR 分块等待超时（已收 %d 字节）", total)
                 break
             try:
@@ -226,11 +228,11 @@ class ClipboardReader:
             except xerror.XError:
                 break
             if not chunk:
-                break   # 零长分块 = 结束标记
+                return b"".join(chunks) if chunks else None  # 仅结束标记表示完整传输
             chunks.append(chunk)
             total += len(chunk)
             if total > self.max_bytes or time.monotonic() > deadline:
                 log.warning("INCR 数据超限或超时，中止读取（已收 %d 字节）",
                             total)
                 break
-        return b"".join(chunks) if chunks else None
+        return None  # 超时、断流、超限均不可把半截数据写入历史

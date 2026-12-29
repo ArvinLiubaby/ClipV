@@ -68,7 +68,7 @@ def probe_wl_data_control(wl_paste: Optional[str]) -> bool:
     """探测 Wayland 合成器是否支持 data-control（后台应用读取剪贴板的前提）。
 
     探测方法：后台（无焦点）执行 `wl-paste --list-types`。
-    - 支持 data-control：立即返回（有/无内容都算支持）；
+    - 成功返回或明确提示无选区：视为支持；其他错误不作为可用依据；
     - 仅支持 wl_data_device（如旧版 GNOME）：无焦点会阻塞等待 → 超时判为不支持。
     """
     if not wl_paste:
@@ -76,12 +76,11 @@ def probe_wl_data_control(wl_paste: Optional[str]) -> bool:
     try:
         proc = subprocess.run(
             [wl_paste, "--list-types"],
-            capture_output=True, text=True, timeout=2.0)
-    except subprocess.TimeoutExpired:
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            text=True, errors="replace", timeout=2.0)
+    except (subprocess.TimeoutExpired, OSError):
         return False
-    except OSError:
-        return False
-    stderr = (proc.stderr or "").lower()
-    if "not support" in stderr or "data-control" in stderr:
-        return False
-    return True
+    stderr = (proc.stderr or "").strip().lower()
+    if proc.returncode != 0:
+        return proc.returncode == 1 and stderr in ("no selection", "nothing is copied")
+    return "not support" not in stderr and "data-control" not in stderr

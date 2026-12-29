@@ -125,6 +125,14 @@ class ImagePreview:
             self.show_for(path)
         return False
 
+    def dispose(self) -> None:
+        self.set_enabled(False)
+        if self._win is not None:
+            self._win.destroy()
+            self._win = self._image = None
+        self._cache.clear()
+        self._cache_order.clear()
+
     # ------------------------------------------------------ 显示
     def show_for(self, path: str) -> bool:
         """立即显示指定图片的预览；加载失败返回 False（不弹窗）。"""
@@ -141,6 +149,10 @@ class ImagePreview:
         x, y = self._position(iw, ih)
         win.move(x, y)
         return True
+
+    def load_for_tooltip(self, path: str) -> Optional[GdkPixbuf.Pixbuf]:
+        """Wayland 下使用 GTK 原生 tooltip 定位，不创建独立 POPUP。"""
+        return self._load(path)
 
     def _load(self, path: str) -> Optional[GdkPixbuf.Pixbuf]:
         """加载并按 fit 框缩放（不放大）；带 FIFO 缓存。"""

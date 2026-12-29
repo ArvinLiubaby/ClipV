@@ -46,6 +46,8 @@ class Daemon:
         self._signal_sources: List[int] = []
         self._shutting_down = False
         self._target_wid: Optional[int] = None
+        self._paste_source = 0
+        self._focus_source = 0
         self._hotkey_warned = False
         self._hotkey_owner: Optional[str] = None  # de / self / conflict
 
@@ -56,7 +58,8 @@ class Daemon:
             self.session, self.config, x11=self.x11,
             on_captured=self._on_captured, on_degraded=self._on_degraded)
         self.panel = ClipvPanel(self.store, self.config,
-                                on_activate=self._on_activated)
+                                on_activate=self._on_activated,
+                                on_settings=self.show_hotkey_dialog)
         self.ipc_server = ipc.IpcServer(cfg_mod.socket_path(),
                                         self._ipc_handler_thread)
         self.tray: Optional[tray_mod.TrayIcon] = None
@@ -65,7 +68,11 @@ class Daemon:
 
     # ------------------------------------------------------------ 初始化
     def _init_x11(self) -> None:
-        from .x11util import X11, X11Unavailable
+        try:
+            from .x11util import X11, X11Unavailable
+        except ImportError:
+            log.warning("未安装 python-xlib，使用 GTK 剪贴板兼容模式")
+            return
         try:
             self.x11 = X11()
         except X11Unavailable as exc:
@@ -106,6 +113,7 @@ class Daemon:
 
     def _grab_hotkey(self) -> None:
         hotkey = self.config.get("hotkey.toggle")
+        self._hotkey_warned = False
         if self.x11 is None:
             if not self.session.is_wayland:
                 return
@@ -179,7 +187,8 @@ class Daemon:
         try:
             from .hotkey_dialog import HotkeyDialog
             dialog = HotkeyDialog(self.config.get("hotkey.toggle"),
-                                  on_save=self._apply_hotkey_setting)
+                                  on_save=self._apply_hotkey_setting,
+                                  theme=self.config.get("ui.theme"))
             dialog.connect("destroy",
                            lambda *_: setattr(self, "_hotkey_dialog", None))
             self._hotkey_dialog = dialog
@@ -201,7 +210,7 @@ class Daemon:
             return True
         try:
             from .about_dialog import AboutDialog
-            dialog = AboutDialog()
+            dialog = AboutDialog(theme=self.config.get("ui.theme"))
             dialog.connect("destroy",
                            lambda *_: setattr(self, "_about_dialog", None))
             self._about_dialog = dialog
@@ -213,42 +222,35 @@ class Daemon:
             log.exception("打开关于对话框失败")
             return False
 
-    @staticmethod
-    def _is_gnome_desktop(desktop: str) -> bool:
-        return any(name in desktop for name in ("gnome", "unity", "ubuntu", "pop"))
-
     def _apply_hotkey_setting(self, hotkey: str) -> Tuple[bool, str]:
         """应用新快捷键：写配置 → 更新桌面绑定（Cinnamon/GNOME 系）→ 立即重新注册。
 
         返回 (是否成功, 反馈信息)，失败信息由对话框展示。
         """
         try:
+            self.config.reload_if_changed()
+            if self.config.load_error:
+                return False, "配置文件有误，请修复后再保存快捷键"
+            previous = self.config.get("hotkey.toggle")
             normalized = self.config.set("hotkey.toggle", hotkey)
         except Exception as exc:
             return False, f"保存配置失败：{exc}"
 
-        desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+        from .cli import (_clipv_command, _is_gnome_desktop,
+                          _shortcut_install_cinnamon, _shortcut_install_gnome)
+        desktop = self.session.desktop.lower()
         de_msg = None
-        if "cinnamon" in desktop and shutil.which("gsettings"):
+        if ("cinnamon" in desktop or _is_gnome_desktop(desktop)) and shutil.which("gsettings"):
             try:
-                from .cli import _clipv_command, _shortcut_install_cinnamon
-                rc = _shortcut_install_cinnamon(normalized, _clipv_command())
+                install = (_shortcut_install_cinnamon if "cinnamon" in desktop
+                           else _shortcut_install_gnome)
+                rc = install(normalized, _clipv_command())
             except Exception:
                 log.exception("写入桌面快捷键失败")
                 rc = 1
             if rc != 0:
-                de_msg = ("已保存配置，但写入桌面快捷键失败"
-                          "（可重试，或运行 `clipv shortcut install`）")
-        elif self._is_gnome_desktop(desktop) and shutil.which("gsettings"):
-            try:
-                from .cli import _clipv_command, _shortcut_install_gnome
-                rc = _shortcut_install_gnome(normalized, _clipv_command())
-            except Exception:
-                log.exception("写入桌面快捷键失败")
-                rc = 1
-            if rc != 0:
-                de_msg = ("已保存配置，但写入桌面快捷键失败"
-                          "（可重试，或运行 `clipv shortcut install`）")
+                self.config.set("hotkey.toggle", previous)
+                return False, "桌面绑定失败，已恢复原配置。请检查快捷键冲突或桌面设置。"
         elif not self.session.is_x11:
             # Wayland 其他桌面：无法程序化绑定桌面热键
             de_msg = (f"已保存快捷键 {normalized}，但当前桌面无法自动绑定；"
@@ -257,6 +259,10 @@ class Daemon:
         self._apply_config(force=True)   # 立即按新键重新注册/接管（不等轮询）
         if de_msg is not None:
             return False, de_msg
+        if self._hotkey_owner == "conflict":
+            self.config.set("hotkey.toggle", previous)
+            self._apply_config(force=True)
+            return False, f"{normalized} 已被占用，已恢复原配置"
         send_notification("ClipV", f"快捷键已更新：{normalized}")
         return True, normalized
 
@@ -284,7 +290,19 @@ class Daemon:
             return
         self.show_panel()
 
+    def _cancel_pending(self) -> None:
+        if self._paste_source:
+            GLib.source_remove(self._paste_source)
+            self._paste_source = 0
+        if self._focus_source:
+            GLib.source_remove(self._focus_source)
+            self._focus_source = 0
+
     def show_panel(self) -> None:
+        self._cancel_pending()
+        if self.panel.is_visible():
+            self.panel.present()
+            return
         # 记录目标窗口必须在面板取得焦点之前（供自动粘贴时恢复）
         if self.x11 is not None:
             try:
@@ -293,17 +311,20 @@ class Daemon:
                 self._target_wid = None
         self.panel.show_at_cursor()
         # 兜底：present() 被 WM 焦点窃取防护拒绝时，X11 层强制聚焦
-        GLib.timeout_add(_FOCUS_CHECK_DELAY_MS, self._ensure_panel_focus)
+        if self.x11 is not None:
+            self._focus_source = GLib.timeout_add(_FOCUS_CHECK_DELAY_MS, self._ensure_panel_focus)
 
     def _ensure_panel_focus(self) -> bool:
         """面板显示后校验输入焦点；仍留在原窗口时强制聚焦。"""
+        self._focus_source = 0
         if self.x11 is None or not self.panel.is_visible():
             return False
         try:
             wid = self.panel.xid()
             if not wid:
                 return False
-            if self.x11.active_window() != wid:
+            current = self.x11.active_window()
+            if current != wid and current in (None, self._target_wid):
                 if self.x11.force_focus(wid):
                     log.info("面板未获得焦点，已强制聚焦（wid=%s）", hex(wid))
         except Exception:
@@ -325,6 +346,7 @@ class Daemon:
 
     # ------------------------------------------------------------ 面板确认
     def _on_activated(self, entry, want_paste: bool) -> None:
+        self._cancel_pending()
         # 写回剪贴板（先抑制自身写入，避免被监听回环）
         self.monitor.mark_self_write(entry.content)
         if entry.kind == IMAGE_KIND:
@@ -344,30 +366,54 @@ class Daemon:
             log.debug("已写回剪贴板（自动粘贴关闭或仅复制）")
             return
         delay = int(self.config.get("paste.delay_ms"))
-        GLib.timeout_add(delay, self._do_paste_oneshot)
+        self._paste_source = GLib.timeout_add(delay, self._do_paste_oneshot)
 
     def _do_paste_oneshot(self) -> bool:
-        self._do_paste()
+        self._paste_source = 0
+        if self.panel.is_visible() or self._shutting_down:
+            return False
+        if self.session.is_x11:
+            # 目标消失或用户已切到第三个窗口时，绝不能向未知窗口粘贴。
+            target = self._target_wid
+            if (not target or self.x11 is None
+                    or self.x11.active_window() not in (None, target, self.panel.xid())
+                    or not self.x11.activate_window(target)):
+                self._paste_cancelled()
+                return False
+            self._paste_source = GLib.timeout_add(_PASTE_FOCUS_DELAY_MS, self._inject_oneshot)
+        else:
+            self._inject_ctrl_v()
         return False
-
-    def _do_paste(self) -> None:
-        """X11：先激活原窗口再注入；Wayland：直接注入（合成器决定焦点）。"""
-        if self.session.is_x11 and self.x11 is not None and self._target_wid:
-            if self.x11.window_exists(self._target_wid):
-                self.x11.activate_window(self._target_wid)
-                GLib.timeout_add(_PASTE_FOCUS_DELAY_MS, self._inject_oneshot)
-                return
-        self._inject_ctrl_v()
 
     def _inject_oneshot(self) -> bool:
-        self._inject_ctrl_v()
+        self._paste_source = 0
+        if self.panel.is_visible() or self._shutting_down:
+            return False
+        if not self._target_wid or self.x11.active_window() != self._target_wid:
+            self._paste_cancelled()
+        else:
+            self._inject_ctrl_v()
         return False
 
+    @staticmethod
+    def _paste_cancelled() -> None:
+        send_notification("ClipV", "目标窗口已变更，内容已复制，请手动粘贴")
+
     def _inject_ctrl_v(self) -> None:
-        result = paste_ctrl_v(
-            self.session, self.x11 if self.session.is_x11 else None)
+        if self.session.is_wayland:
+            # 外部工具可能等待合成器；GTK 必须继续为目标窗口提供选区数据。
+            def worker():
+                result = paste_ctrl_v(self.session)
+                GLib.idle_add(self._paste_finished, result)
+            threading.Thread(target=worker, name="clipv-wayland-paste", daemon=True).start()
+            return
+        self._paste_finished(paste_ctrl_v(self.session, self.x11))
+
+    def _paste_finished(self, result) -> None:
+        if self._shutting_down:
+            return
         if result.ok:
-            log.debug("自动粘贴完成（%s）", result.method)
+            log.debug("已发送粘贴按键（%s，目标应用是否接受由桌面决定）", result.method)
         else:
             log.warning("自动粘贴不可用：%s", result.detail)
             send_notification(
@@ -417,8 +463,10 @@ class Daemon:
             total, pinned = self.store.stats()
             return {"ok": True, "data": {
                 "pid": os.getpid(),
+                "version": __version__,
                 "session": self.session.session_type,
                 "desktop": self.session.desktop,
+                "watch_running": self.monitor.watch_running,
                 "panel_visible": self.panel.is_visible(),
                 "total": total, "pinned": pinned,
                 "hotkey": self.config.get("hotkey.toggle"),
@@ -432,14 +480,20 @@ class Daemon:
             kind = request.get("kind") or "text"
             if kind not in ("text", "image"):
                 return {"ok": False, "error": f"未知条目类型：{kind}"}
-            if kind == "image" and not (
-                    isinstance(content, str) and os.path.isfile(content)):
+            if not isinstance(content, str) or "\x00" in content:
+                return {"ok": False, "error": "无效的剪贴板内容"}
+            if not all(isinstance(request.get(k), (str, type(None)))
+                       for k in ("source_app", "source_class")):
+                return {"ok": False, "error": "无效的来源信息"}
+            if kind == IMAGE_KIND and not os.path.isfile(content):
                 return {"ok": False, "error": "图片文件不存在"}
             self.monitor.ingest_external(
                 content, source_app=request.get("source_app"),
                 source_class=request.get("source_class"), kind=kind)
             return {"ok": True}
         if cmd == "clear":
+            if not isinstance(request.get("all", False), bool):
+                return {"ok": False, "error": "清空范围必须为布尔值"}
             if request.get("all"):
                 removed = self.store.clear_all()
             else:
@@ -474,17 +528,18 @@ class Daemon:
     def _gc_images_tick(self) -> bool:
         """周期清理不再被历史条目引用的图片文件。"""
         try:
-            gc_orphan_images(self.store)
+            gc_orphan_images(self.store, grace_seconds=15)
         except Exception:
             log.debug("图片清理失败", exc_info=True)
         return True
 
     def _apply_config(self, force: bool = False) -> None:
+        last_error = self.config.load_error
         changed = self.config.reload_if_changed() or force
+        if self.config.load_error and self.config.load_error != last_error:
+            log.warning("配置有误，继续使用上次有效配置：%s", self.config.load_error)
         if not changed:
             return
-        if self.config.load_error:
-            log.warning("%s", self.config.load_error)
         self.store.max_items = self.config.get("history.max_items")
         self.panel.refresh_theme()
         if self.panel.is_visible():
@@ -511,7 +566,9 @@ class Daemon:
             if self._gc_source:
                 GLib.source_remove(self._gc_source)
                 self._gc_source = 0
+            self._cancel_pending()
             self.monitor.stop()
+            self.panel.destroy()
             if self.tray is not None:
                 self.tray.destroy()
                 self.tray = None

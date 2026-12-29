@@ -6,7 +6,12 @@
 import unittest
 from unittest import mock
 
-from Xlib import X, XK
+try:
+    from Xlib import X, XK
+except ModuleNotFoundError as exc:
+    if exc.name != "Xlib":
+        raise
+    raise unittest.SkipTest("X11 按键测试需要 python-xlib") from exc
 
 from clipv import x11util
 

@@ -2,7 +2,7 @@
 
 > 本文档为设计与需求文档；面向用户的介绍、安装与使用说明见项目根目录 [README.md](../README.md)。
 
-**版本**：2.3.2（面板视觉焕新：深蓝绿底 + 翠绿强调，见文末「修订记录」）
+**版本**：2.4.0（分类筛选、按视口渲染、统一明暗主题和 Wayland 采集）
 **定位**：Linux 下的剪贴板历史管理工具，类似 Windows `Win+V`。
 **命令名**：`clipv`
 
@@ -40,14 +40,14 @@ ClipV 在后台运行，自动记录系统剪贴板内容。用户通过全局�
 | F-14 | 固定条目不被自动清理 | 中 | 条数上限、清空操作均不涉及固定条目（`clear --all` 除外） |
 | F-15 | 支持删除单条历史 | 中 | |
 | F-16 | 支持一键清空非固定历史 | 中 | 修订：改为"同键二次确认"（连按 2 次，2.5s 内），防误删 |
-| F-17 | 每条记录显示内容预览、时间、来源应用 | 中 | 修订：Wayland 下来源应用显示"未知"（安全模型限制）；图片条目显示行内缩略图 + "[图片] 宽×高"，2.1.2 起悬停缩略图弹出放大预览（preview.py） |
+| F-17 | 每条记录显示内容预览、时间、来源应用 | 中 | 修订：Wayland 下省略来源应用（安全模型限制）；图片条目显示行内缩略图 + "[图片] 宽×高"，2.1.2 起悬停缩略图弹出放大预览（preview.py） |
 
 ### 2.3 历史面板
 
 | 编号 | 功能 | 优先级 | 说明 |
 | :--- | :--- | :--- | :--- |
 | F-20 | 通过全局快捷键呼出/隐藏面板 | 高 | 修订：X11 由守护进程自主抢占注册（`XGrabKey`）；Wayland 下普通应用无法抢占全局键，**必须**通过桌面环境快捷键绑定 `clipv toggle`（F-63 升为必选路径） |
-| F-21 | 面板显示历史条目列表 | 高 | 固定组与普通组分区展示；面板默认 690×780（约 v2.0 可视面积的 1.5 倍），小屏幕自动夹取位置 |
+| F-21 | 面板显示历史条目列表 | 高 | 默认 690×780，按所在工作区收缩。固定组置顶，使用等高行和视口上下占位，仅为附近 32 条记录创建控件。 |
 | F-22 | 支持键盘上下键选择 | 高 | 焦点常驻搜索框，↑/↓ 直接移动列表选择（2.2 起补充 Home/End/PageUp/PageDown）；面板显示后校验输入焦点，被 WM 焦点窃取防护拒绝时由 X11 层强制聚焦 |
 | F-23 | 按 Enter 确认选择 | 高 | 确认=写回剪贴板（+可选粘贴）并关闭面板 |
 | F-24 | 按 Esc 关闭面板 | 高 | |
@@ -65,7 +65,8 @@ ClipV 在后台运行，自动记录系统剪贴板内容。用户通过全局�
 | F-40 | 面板内提供搜索框 | 高 | 呼出后自动聚焦 |
 | F-41 | 输入关键词实时过滤历史 | 高 | 2.2 起 90ms 防抖 + 行部件复用（差量重建），快速输入不卡顿 |
 | F-42 | 支持匹配文本内容 | 高 | 大小写不敏感子串匹配；图片条目可用"图片/image"关键词命中 |
-| F-43 | 搜索结果高亮关键词 | 低 | 预览行内高亮命中片段 |
+| F-43 | 搜索结果高亮关键词 | 低 | 预览展示首个匹配附近的文本；Unicode 大小写折叠后按原始字符位置高亮。 |
+| F-44 | 筛选历史 | 中 | Alt+1 到 Alt+5：全部、文本、链接、图片、已固定。单条 HTTP(S) 地址作为链接展示，不新增存储类型，不发起网络请求。 |
 
 ### 2.5 快捷键
 
@@ -78,9 +79,11 @@ ClipV 在后台运行，自动记录系统剪贴板内容。用户通过全局�
 | 确认选择 | `Enter` | 否 | |
 | 仅复制到剪贴板 | `Ctrl+Enter` | 否 | 2.2 新增，不触发自动粘贴 |
 | 关闭面板 | `Esc` | 否 | |
-| 固定/取消固定 | `Ctrl+P` | 是 | |
-| 删除当前条目 | `Delete` | 是 | |
-| 清空非固定历史 | `Ctrl+Shift+Delete` | 是 | 二次确认（F-16） |
+| 聚焦并全选搜索词 | `Ctrl+F` | 否 | |
+| 切换分类 | `Alt+1` 至 `Alt+5` | 否 | 顺序与面板一致 |
+| 固定/取消固定 | `Ctrl+P` | 否 | |
+| 删除当前条目 | `Delete` | 否 | |
+| 清空非固定历史 | `Ctrl+Shift+Delete` | 否 | 同一操作 2.5 秒内二次确认，关闭面板或改变筛选即取消 |
 
 ### 2.6 配置功能
 
@@ -143,10 +146,10 @@ ClipV 在后台运行，自动记录系统剪贴板内容。用户通过全局�
 4. 历史面板弹出并聚焦搜索框（显示前先记录当前焦点窗口，供粘贴用）。
 5. 用户输入关键词过滤，或直接 ↑/↓ 选择。
 6. 按 `Enter` 确认（或鼠标单击条目）。
-7. 选中内容写回系统剪贴板。
-8. 面板**先隐藏**；若开启自动粘贴：
-   - X11：重新激活第 4 步记录的原窗口 → 延迟（默认 120ms）注入 `Ctrl+V`；
-   - Wayland：延迟注入 `Ctrl+V`（ydotool/wtype）；
+7. 按 id 取完整记录，**先隐藏面板**，将选中内容写回系统剪贴板并置顶，保留 id 与固定标志。
+8. 若开启自动粘贴且非仅复制：
+   - X11：延迟（默认 120ms）后尝试激活原窗口 → 再等 90ms 确认活动窗口与目标相同才注入 `Ctrl+V`；目标改变、激活失败或面板重新打开时取消；
+   - Wayland：延迟后异步发送 `Ctrl+V`（ydotool/wtype），使 GTK 主线程可响应目标程序的剪贴板请求。按键已发送并不保证目标应用接受；
    - 若工具不可用：不注入，发系统通知"已复制，请手动粘贴"（F-64）。
 9. 流程结束，原窗口保持焦点。
 
@@ -171,7 +174,7 @@ ClipV 在后台运行，自动记录系统剪贴板内容。用户通过全局�
 
 - X11 + Cinnamon（muffin WM），Python 3.12（GTK3/PyGObject 为系统包，Cinnamon 环境自带）
 - 已知环境事实：
-  - `Super+V` 已被 Cinnamon 自定义快捷键占用（原指向 `copyq-toggle`）→ 用 `clipv shortcut install` 重绑（自动备份、可 `remove` 还原）；
+  - 若 `Super+V` 已绑定其他自定义命令，2.4.0 起提示冲突而非覆盖。改用其他组合键或手动解除冲突；重复配置 ClipV 时保留首次备份，还原失败时不删备份；
   - Cinnamon 菜单 applet（Cinnamenu 等）的“Super 单键开菜单”（overlay-key）与 `Super+V` 可正常共存：muffin 6.x 对纯修饰键绑定有避让处理（实机验证；曾误诊为 active grab 吞键，真因是自定义快捷键命令失效+绑定缓存未重载）；
   - muffin 存在"窗口每次重映射上移约 36px"缺陷 → 面板每次显示前显式设置几何位置来规避；
   - 面板显示后由守护进程校验 `_NET_ACTIVE_WINDOW`，若 WM（焦点窃取防护）未把焦点转给面板，用 `XSetInputFocus` 强制切换输入焦点（实机验证：即使 present() 被拒，键盘导航也可用）；
@@ -183,10 +186,10 @@ ClipV 在后台运行，自动记录系统剪贴板内容。用户通过全局�
 | :--- | :--- | :--- | :--- |
 | 剪贴板监听 | ✅ Gtk.Clipboard owner-change（文本 + 图片） | ✅ wl-paste --watch（文本 + 图片；`_ingest` 按 MIME 采集） | ❌ 降级：建议 X11 会话或桌面扩展；`doctor` 提示 |
 | 全局热键 | ✅ 自主注册（冲突时提示） | ⚠️ 需 DE 绑定 `clipv toggle`；GNOME 系/Cinnamon 可由 `shortcut install` 写入 gsettings | ⚠️ 同左 |
-| 来源应用 | ✅ | ❌ 显示"未知" | ❌ |
+| 来源应用 | 按活动窗口估计 | 不可用，面板省略来源 | 不可用 |
 | 忽略/敏感内容 | ✅ `ignore.apps` 按来源应用忽略 | ⚠️ 仅 KDE sensitive hint 跳过 | ⚠️ 同左 |
 | 自动粘贴 | ✅ XTest | ⚠️ 需 ydotool/wtype | ⚠️ 同左 |
-| 图片悬停预览 | ✅ override-redirect 浮窗 | – 暂不启用（xdg_popup 无法自定位且可能干扰焦点） | – |
+| 图片悬停预览 | 自绘 POPUP 浮窗 | GTK 原生图片提示 | GTK 原生图片提示，已有的图片条目仍可查看 |
 | 面板定位 | ✅ 精确居中所属显示器 | ⚠️ 合成器决定（跳过 `move`） | ⚠️ 同左 |
 
 Wayland 采集路径说明：`wl-paste --watch` 在每次选区变化时把当前数据经 stdin 交给
@@ -195,7 +198,7 @@ Wayland 采集路径说明：`wl-paste --watch` 在每次选区变化时把当�
 `image/png` 原始字节直存、其余格式解码转 PNG（`images.save_image_bytes`）；
 文本路径若选区同时提供图片（浏览器"复制图片"）则经 `wlclip.list_types/fetch`
 补读图片（与 X11 图片优先语义一致）；图片文件 URI（`text/uri-list`）转存为图片条目。
-Wayland 条目来源应用保持为空（UI 显示"未知"）；图片自写回抑制在 ingest 路径按像素指纹生效。
+Wayland 条目来源应用保持为空（面板省略，CLI 显示“未知”）；图片自写回抑制在 ingest 路径按像素指纹生效。
 
 ### 4.4 目录结构
 
@@ -208,7 +211,7 @@ ClipV/
 ├── docs/
 │   └── design.md           # 本文档（功能需求与设计）
 ├── packaging/
-│   ├── build_deb.sh        # 一键构建 deb（纯 Python 源码包，约 48 KB）
+│   ├── build_deb.sh        # 一键构建 deb（纯 Python 源码包，小于 100 KB）
 │   └── icons/clipv.svg     # 品牌图标（安装到 hicolor 图标主题）
 ├── dist/                   # 构建产物（clipv_<版本>_all.deb）
 ├── clipv/
@@ -225,7 +228,8 @@ ClipV/
 │   ├── clipboard.py        # 剪贴板监听（文本+图片；owner-change 触发 → 异步选区读取）
 │   ├── x11clip.py          # X11 选区异步读取（python-xlib，独立连接/超时/INCR）
 │   ├── wlclip.py           # Wayland 剪贴板辅助（wl-paste MIME 判定/按类型补读）
-│   ├── panel.py            # 历史面板 UI（GTK3 + Cairo + CSS）
+│   ├── appearance.py       # GTK3 色板、共享样式和按钮
+│   ├── panel.py            # 历史面板、筛选与视口渲染（GTK3 + Cairo）
 │   ├── hotkey_dialog.py    # 快捷键设置对话框（按键录制）
 │   ├── about_dialog.py     # 关于对话框（版本 / 仓库地址 / 许可）
 │   ├── preview.py          # 图片悬停预览浮动卡（延迟弹出/定位/缓存）
@@ -238,10 +242,10 @@ ClipV/
 
 **方式一：deb 安装包（推荐，普通用户）**
 
-适用于 Debian/Ubuntu 系（Linux Mint 22 / Ubuntu 24.04 等）。deb 为纯 Python 源码包（**约 48 KB**，`Architecture: all`）：GUI 依赖直接使用发行版系统包（GTK3/PyGObject，Cinnamon/Mint/Ubuntu 默认预装），由 apt 自动解析，无需 venv/pip。将 `dist/clipv_<版本>_all.deb` 分发（GitHub Releases / 网盘等）后，用户下载并执行：
+适用于 Debian/Ubuntu 系（Linux Mint 22 / Ubuntu 24.04 等）。deb 为纯 Python 源码包（**小于 100 KB**，`Architecture: all`）：GUI 依赖直接使用发行版系统包（GTK3/PyGObject，Cinnamon/Mint/Ubuntu 默认预装），由 apt 自动解析，无需 venv/pip。将 `dist/clipv_<版本>_all.deb` 分发（GitHub Releases / 网盘等）后，用户下载并执行：
 
 ```bash
-sudo apt install ./clipv_2.0.0_all.deb     # 在 deb 所在目录执行；文件名随版本变化
+sudo apt install ./clipv_2.4.0_all.deb     # 在 deb 所在目录执行；文件名随版本变化
 ```
 
 - 安装位置 `/usr/lib/python3/dist-packages/clipv`，命令入口 `/usr/bin/clipv`；图形界面下也可双击 deb 安装；
@@ -376,12 +380,20 @@ packaging/build_deb.sh      # 产物：dist/clipv_<版本>_all.deb（含解包�
 | 1 | 应用图标换新 | 保留磁盘图标族几何（48 网格、40×40 tile、rx9、阴影+顶部白高光、V 垂直居中），色板换为面板同源：深蓝绿纵向渐变底 + 顶部翠绿微光 + 翠绿 V（#30d078）+ 1px 细描边提升深色壁纸辨识度；docs/logo.png 同步 |
 | 2 | 计数角标胶囊 | 右下角「N 条」改为翠绿柔光胶囊：accent_soft 底 + accent_line 描边 + 翠绿圆点（6px）+ 翠绿 12px 半粗计数（参考图状态药丸样式） |
 
-### Wayland 支持增强（v2.3.2 之后，未发版）
+### v2.4.0：Wayland 支持与桌面集成
 
 | # | 变更 | 说明 |
 | :--- | :--- | :--- |
 | 1 | Wayland 图片剪贴板 | `_ingest` 读取 wl-paste 注入的 `CLIPBOARD_TYPE`/`CLIPBOARD_STATE`：`image/png` 原始字节直存、其余图片格式解码转 PNG、`text/uri-list` 图片文件转存；文本路径下若选区同时提供图片则经 `wlclip.list_types/fetch` 补读图片（与 X11 图片优先一致）；`sensitive`/`nil` 状态跳过（KDE 密码管理器提示/剪贴板清空） |
 | 2 | GNOME 系快捷键自动配置 | `clipv shortcut install/remove` 支持 GNOME/Ubuntu/Pop/Unity：经 gsettings 写入 `org.gnome.settings-daemon.plugins.media-keys` 自定义快捷键（Wayland 下同样生效），原绑定备份可还原；快捷键设置对话框保存后同步更新 GNOME 绑定；`_gsettings_get` 兼容 `@as []` 等 GVariant 注解输出 |
-| 3 | 面板/预览 Wayland 适配 | 面板检测 Wayland 后端后跳过 `move`（位置由合成器决定）；Wayland 下禁用图片悬停预览浮窗（xdg_popup 无法自定位且可能干扰焦点），行内缩略图保留 |
+| 3 | 面板/预览 Wayland 适配 | 面板检测 Wayland 后端后跳过 `move`（位置由合成器决定）；保留行内缩略图，悬停改用原生 GTK 图片提示，不依赖独立浮窗定位 |
 | 4 | 热键状态与诊断 | 守护进程在 Wayland 下上报 `hotkey_owner`: `de`（桌面已绑定）/`de-unbound`（未绑定）；`clipv doctor` 给出 GNOME/Cinnamon 自动绑定与手动绑定指引，并区分 wl-clipboard 未安装与 data-control 不支持两种降级原因 |
 | 5 | IPC 与存储校验 | IPC `add` 支持 `kind`（`text`/`image`），图片条目校验文件存在；`ClipboardMonitor._consider_capture` 的图片自写回像素指纹抑制覆盖 ingest 路径 |
+
+### v2.4.0：面板、性能与稳定性
+
+- **交互**：明暗主题共用 `appearance.py`。面板提供五项筛选、结果计数、搜索定位、直接复制、固定及删除；顶部可切换主题或打开快捷键设置。清空仅针对全部非固定记录，按钮和快捷键不能交叉确认。
+- **大列表**：等高内容行，32 条视口缓冲；首末项和翻页基于结果集索引。缓存键包含 SQLite `total_changes` 与 `data_version`，区分本进程写入与其他连接提交。无关键词时不进全文匹配函数；短文本在预览内筛选，存在长文本时仍查全文。确认、删除或移动选择之前立即应用尚未触发的防抖搜索。
+- **数据**：正文与图片路径分别按类型和哈希去重。写事务内原位提升相同内容，保留条目 ID 和固定标记；`clipv list -n` 在 SQL 内限量。新增排序索引，原表结构及历史库位置不变。
+- **安全边界**：图片同目录临时写入后原子替换；定时清理只处理仓库中符合命名规则、超过宽限期且未引用的常规 PNG。X11 传输中断或超限时丢弃整个载荷。敏感来源优先跳过；Wayland 不提供应用识别，依赖来源程序主动标记。
+- **运行与构建**：配置写入失败回滚，有错误的热重载保留上次有效值。IPC 请求与响应每帧限 16 MiB，失败不当作离线重试。构建按次创建临时目录，校验实际解包路径与版本，再复制到 `dist/`。

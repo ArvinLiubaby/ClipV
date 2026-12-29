@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import gi
 
@@ -34,7 +34,9 @@ from .images import (IMAGE_KIND, is_image_path, load_pixbuf, save_image_file,
 from .session import SessionInfo
 from .store import content_hash
 from .util import truncate_text
-from .x11clip import ClipboardReader
+
+if TYPE_CHECKING:
+    from .x11clip import ClipboardReader
 
 log = logging.getLogger("clipv.clipboard")
 
@@ -70,6 +72,7 @@ class ClipboardMonitor:
         self._clipboard: Optional[Gtk.Clipboard] = None
         self._owner_handler = 0
         self._debounce_source = 0
+        self._source = (None, None)
         self._watch_pid = 0
         self._watch_retry = _WATCH_RETRY_MIN
         self._watch_fail_count = 0
@@ -88,6 +91,10 @@ class ClipboardMonitor:
         self._suppress_image_at: float = 0.0
 
     # ------------------------------------------------------------ 生命周期
+    @property
+    def watch_running(self) -> bool:
+        return bool(self._watch_pid if self.session.is_wayland else self._owner_handler)
+
     def start(self) -> None:
         if self.session.is_wayland:
             self._start_wayland_watch()
@@ -96,6 +103,7 @@ class ClipboardMonitor:
             self._owner_handler = self._clipboard.connect(
                 "owner-change", self._on_owner_change)
             try:
+                from .x11clip import ClipboardReader
                 self._reader = ClipboardReader()
             except Exception as exc:
                 self._reader = None
@@ -162,6 +170,17 @@ class ClipboardMonitor:
     # ------------------------------------------------------------ X11 触发
     def _on_owner_change(self, _clipboard, _event) -> None:
         self._remove_debounce()
+        # 事件到达就让旧任务失效，并在用户切换窗口前判断来源。敏感应用的
+        # 内容不能等图片已经写入磁盘后才过滤。
+        self._read_gen += 1
+        self._source = (None, None)
+        if self.x11 is not None:
+            try:
+                self._source = self.x11.window_info(self.x11.active_window())
+            except Exception:
+                log.debug("获取来源窗口失败", exc_info=True)
+        if self._ignored(*self._source):
+            return
         ms = max(60, int(self.config.get("daemon.poll_interval_ms")))
         self._debounce_source = GLib.timeout_add(ms, self._on_change_debounce)
 
@@ -176,15 +195,7 @@ class ClipboardMonitor:
         if self._stopping:
             return False
         if self._reader is not None and self._worker is not None:
-            self._read_gen += 1
-            source_app = source_class = None
-            if self.x11 is not None:
-                try:
-                    wid = self.x11.active_window()
-                    source_app, source_class = self.x11.window_info(wid)
-                except Exception:
-                    log.debug("获取来源窗口失败", exc_info=True)
-            self._queue.put((self._read_gen, source_app, source_class))
+            self._queue.put((self._read_gen, *self._source))
         else:
             self._read_clipboard()   # 回退：GTK 同步路径
         return False
@@ -208,6 +219,8 @@ class ClipboardMonitor:
                     gen, source_app, source_class = nxt
                 if self._stopping:
                     break
+                if gen != self._read_gen:
+                    continue
                 try:
                     capture = self._capture_from_reader(self._reader)
                 except Exception:
@@ -304,6 +317,8 @@ class ClipboardMonitor:
         if not targets:
             return None
         target_set = set(targets)
+        if "x-kde-passwordManagerHint" in target_set:
+            return None
         if "image/png" in target_set:
             raw = reader.fetch("image/png")
             if raw:
@@ -387,7 +402,7 @@ class ClipboardMonitor:
         wl_paste = self.session.tool_path("wl-paste")
         if not wl_paste or not self.session.wl_data_control:
             reason = ("未安装 wl-clipboard（wl-paste）" if not wl_paste
-                      else "当前合成器不支持 data-control 协议，后台无法读取剪贴板")
+                      else "后台读取探测失败，请检查 Wayland 连接和 data-control 支持")
             self._report_degraded(reason)
             return
         pkg_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -438,12 +453,16 @@ class ClipboardMonitor:
                 self._on_degraded(message)
 
     # ------------------------------------------------------------ 公共入口
+    def _ignored(self, app, app_class) -> bool:
+        source = f"{app or ''} {app_class or ''}".lower()
+        return any(pattern and pattern in source for pattern in self.config.get("ignore.apps"))
+
     def _consider_capture(self, content: str, query_source: bool,
                           source_app: Optional[str] = None,
                           source_class: Optional[str] = None,
                           kind: str = "text") -> None:
         """外部内容（GTK 信号、_ingest 或 IPC add）统一去噪后上报。"""
-        if content is None:
+        if not isinstance(content, str) or "\x00" in content:
             return
         if not content.strip():
             return  # 纯空白无记录价值
@@ -456,31 +475,18 @@ class ClipboardMonitor:
                 return
             # Wayland ingest 等非工作线程路径：图片回写后 GDK 会重编码，
             # 按像素指纹抑制自身写回产生的重复条目（抑制窗口内才执行）
-            if self._suppress_image_path:
+            if self._suppress_image_path and (self.session.is_wayland or query_source):
                 if self._suppress_image_self_write(
                         _Capture(IMAGE_KIND, content)) is None:
-                    log.debug("忽略自身写回的图片（像素指纹一致）")
                     return
         else:
             max_bytes = int(self.config.get("history.max_item_kb")) * 1024
             content = truncate_text(content, max_bytes)
 
-        if query_source and source_app is None and source_class is None \
-                and self.x11 is not None:
-            try:
-                wid = self.x11.active_window()
-                source_app, source_class = self.x11.window_info(wid)
-            except Exception as exc:
-                log.debug("获取来源窗口失败：%s", exc)
-
-        ignore = self.config.get("ignore.apps")
-        if source_class or source_app:
-            hay = f"{source_app or ''} {source_class or ''}".lower()
-            for pattern in ignore:
-                if pattern and pattern in hay:
-                    log.info("命中忽略列表，跳过该条复制（来源=%s）",
-                             source_class or source_app)
-                    return
+        if query_source:
+            source_app, source_class = self._source
+        if self._ignored(source_app, source_class):
+            return
         if self._on_captured is not None:
             self._on_captured(content, source_app, source_class, kind)
 

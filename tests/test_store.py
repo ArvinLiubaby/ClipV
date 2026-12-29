@@ -126,6 +126,48 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(set(self.store.image_paths()),
                          {"/tmp/a.png", "/tmp/b.png"})
 
+    def test_no_query_skips_full_text_callback_and_limit_is_sql(self):
+        self.store.add("A" * 3000)
+        self.store.add("B")
+        self.store.add("a new item")
+        self.assertEqual([r.content for r in self.store.list("a", limit=1)], ["a new item"])
+        def fail(*_):
+            self.fail("无搜索词不应触发全文匹配")
+        self.store.conn.create_function("clipv_match", 3, fail)
+        self.assertEqual(len(self.store.list_previews()), 3)
+        self.assertEqual(len(self.store.list(limit=2)), 2)
+
+    def test_promotion_preserves_id_and_separates_kinds(self):
+        path = "/tmp/" + "z" * 850 + ".png"
+        img, _ = self.store.add(path, kind="image")
+        self.store.set_pinned(img.id, True)
+        note, action = self.store.add(path)
+        self.assertEqual(action, "created")
+        self.assertFalse(note.pinned)
+        updated, action = self.store.add(path, source_app="editor", kind="image")
+        self.assertEqual((updated.id, action), (img.id, "promoted"))
+        self.assertEqual(self.store.get(img.id).source_app, "editor")
+        self.assertEqual(self.store.list_previews()[0].content, path)
+        self.assertEqual(self.store.stats(), (2, 1))
+
+    def test_revision_detects_external_and_local_changes(self):
+        start = self.store.revision()
+        other = Store(self.path)
+        self.addCleanup(other.close)
+        other.add("external")
+        before = self.store.revision()
+        self.assertNotEqual(before, start)
+        self.assertEqual(before, self.store.revision())
+        self.store.add("local")
+        self.assertNotEqual(before, self.store.revision())
+
+    def test_byte_budget_includes_marker_and_is_idempotent(self):
+        from clipv.util import truncate_text
+        text = truncate_text("剪贴板" * 700, 1024)
+        self.assertLessEqual(len(text.encode()), 1024)
+        self.assertTrue(text.endswith("[内容过长已截断]"))
+        self.assertEqual(truncate_text(text, 1024), text)
+
     def test_file_permissions(self):
         mode = os.stat(self.path).st_mode & 0o777
         self.assertEqual(mode, 0o600)  # F-73

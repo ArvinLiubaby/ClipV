@@ -15,7 +15,8 @@ from typing import Callable, Optional
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk  # noqa: E402
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gio, Gtk  # noqa: E402
 
 log = logging.getLogger("clipv.tray")
 
@@ -68,6 +69,7 @@ class TrayIcon:
         self._on_about = on_about
         self._icon_name = _ICON_NAME
         self._indicator = None
+        self._watch = 0
         self._status_icon: Optional[Gtk.StatusIcon] = None
         self._menu: Optional[Gtk.Menu] = None
 
@@ -88,9 +90,16 @@ class TrayIcon:
     def build(self) -> "TrayIcon":
         self._icon_name = _resolve_icon_name()
         self._menu = self._build_menu()
-        if self._try_appindicator():
+        wayland = "wayland" in type(Gdk.Display.get_default()).__name__.lower()
+        if wayland:
+            # 无 SNI 宿主时，旧版 AppIndicator 会回退到仅限 X11 的 StatusIcon。
+            # 监听宿主上线/退出，既不创建无效的 XEmbed，也能兼容桌面启动较晚。
+            self._watch = Gio.bus_watch_name(
+                Gio.BusType.SESSION, "org.kde.StatusNotifierWatcher",
+                Gio.BusNameWatcherFlags.NONE, self._watcher_ready, self._watcher_lost)
             return self
-        self._try_status_icon()
+        if not self._try_appindicator():
+            self._try_status_icon()
         return self
 
     def _build_menu(self) -> Gtk.Menu:
@@ -112,6 +121,13 @@ class TrayIcon:
         menu.append(item_quit)
         menu.show_all()
         return menu
+
+    def _watcher_ready(self, *_args) -> None:
+        if self._watch and self._indicator is None:
+            self._try_appindicator()
+
+    def _watcher_lost(self, *_args) -> None:
+        self._disable_indicator()
 
     def _try_appindicator(self) -> bool:
         mod = _load_ayatana()
@@ -161,12 +177,19 @@ class TrayIcon:
 
     # ------------------------------------------------------------ 清理
     def destroy(self) -> None:
+        if self._watch:
+            Gio.bus_unwatch_name(self._watch)
+            self._watch = 0
+        self._disable_indicator()
+        self._menu = None
         if self._status_icon is not None:
             try:
                 self._status_icon.set_visible(False)
             except Exception:
                 pass
             self._status_icon = None
+
+    def _disable_indicator(self) -> None:
         if self._indicator is not None:
             mod = _load_ayatana()
             if mod is not None:
@@ -175,7 +198,6 @@ class TrayIcon:
                 except Exception:
                     pass
             self._indicator = None
-        self._menu = None
 
 
 def create_tray(on_show: Callable[[], None],
@@ -186,7 +208,7 @@ def create_tray(on_show: Callable[[], None],
     """创建托盘图标；任何失败返回 None（调用方应继续正常工作）。"""
     try:
         tray = TrayIcon(on_show, on_quit, on_settings, on_about).build()
-        return tray if tray.available else None
+        return tray if tray.available or tray._watch else None
     except Exception as exc:
         log.debug("托盘图标不可用：%s", exc)
         return None

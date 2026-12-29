@@ -18,7 +18,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from clipv import cli, images, wlclip
+from clipv import cli, images, session, wlclip
 
 PNG_RAW = wlclip.PNG_SIGNATURE + b"\x00\x00\x00\rIHDR" + b"\x00" * 16
 
@@ -29,6 +29,15 @@ GNOME_ENTRY0 = cli._gnome_entry_schema(GNOME_CUSTOM0)
 
 
 class WlclipTest(unittest.TestCase):
+    def test_wtype_uses_key_and_releases_modifier(self):
+        from clipv import paste
+        info = session.SessionInfo("wayland", "sway", None, "test", {"wtype": "/bin/wtype"})
+        with mock.patch.object(paste, "_run", return_value=True) as run:
+            self.assertTrue(paste.paste_ctrl_v(info).ok)
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[argv.index("-M"):argv.index("-p") + 2],
+                         ["-M", "ctrl", "-k", "v", "-m", "ctrl", "-p", "Control_L"])
+
     def test_preferred_image_mime_png_first(self):
         self.assertEqual(
             wlclip.preferred_image_mime(["text/plain", "image/jpeg", "image/png"]),
@@ -93,6 +102,44 @@ class WlclipTest(unittest.TestCase):
                                return_value="/usr/bin/wl-paste"), \
                 mock.patch.object(wlclip, "_run", return_value=b"12345"):
             self.assertIsNone(wlclip.fetch("image/png", max_bytes=3))
+
+    def _fetch(self, raw, ready=True, status=0):
+        with mock.patch.object(subprocess, "Popen") as popen, \
+                mock.patch.object(wlclip.select, "poll") as poll:
+            proc = popen.return_value.__enter__.return_value
+            proc.stdout = io.BytesIO(raw)
+            proc.wait.return_value = proc.returncode = status
+            poll.return_value.poll.return_value = ready
+            out = wlclip.fetch("image/png", wl_paste="wl-paste", max_bytes=3)
+        return out, proc
+
+    def test_fetch_over_limit_stops_reading(self):
+        out, proc = self._fetch(b"123456789", status=None)
+        self.assertIsNone(out)
+        self.assertEqual(proc.stdout.tell(), 4)
+        proc.kill.assert_called_once_with()
+
+    def test_fetch_exact_limit_and_failure(self):
+        self.assertEqual(self._fetch(b"123")[0], b"123")
+        self.assertIsNone(self._fetch(b"123", status=1)[0])
+
+    def test_fetch_timeout_terminates_process(self):
+        out, proc = self._fetch(b"123", ready=False, status=None)
+        self.assertIsNone(out)
+        self.assertEqual(proc.stdout.tell(), 0)
+        proc.kill.assert_called_once_with()
+
+    def test_data_control_probe(self):
+        for code, stderr, supported in [
+                (0, "", True), (1, "No selection\n", True),
+                (1, "Nothing is copied\n", True), (2, "Nothing is copied", False),
+                (1, "Nothing is copied: failed", False),
+                (1, "", False), (2, "No selection", False),
+                (1, "Failed to connect", False), (0, "No data-control", False)]:
+            proc = subprocess.CompletedProcess([], code, "", stderr)
+            with self.subTest(code=code, stderr=stderr), \
+                    mock.patch.object(subprocess, "run", return_value=proc):
+                self.assertEqual(session.probe_wl_data_control("wl-paste"), supported)
 
     def test_is_image_mime(self):
         self.assertTrue(wlclip.is_image_mime("image/png"))
@@ -185,6 +232,55 @@ class IngestTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(calls, [])
 
+    def test_sensitive_and_cleared_do_not_read_stdin_or_query_types(self):
+        for state in ("sensitive", "nil", "clear", "unknown"):
+            with self.subTest(state=state), \
+                    mock.patch.dict(os.environ, {"CLIPBOARD_STATE": state}), \
+                    mock.patch.object(cli.sys, "stdin") as stdin, \
+                    mock.patch.object(wlclip, "list_types") as query:
+                self.assertEqual(cli.cmd_ingest(None), 0)
+                stdin.buffer.read.assert_not_called()
+                query.assert_not_called()
+
+    def test_legacy_password_hint_disables_all_reads(self):
+        for mime in ("", "text/plain", "image/png"):
+            with self.subTest(mime=mime), \
+                    mock.patch.dict(os.environ, {"CLIPBOARD_STATE": "",
+                                                 "CLIPBOARD_TYPE": mime}), \
+                    mock.patch.object(cli.sys, "stdin") as stdin, \
+                    mock.patch.object(wlclip, "list_types", return_value=[
+                        "image/png", "x-kde-passwordManagerHint", "text/plain"]), \
+                    mock.patch.object(wlclip, "fetch") as fetch:
+                self.assertEqual(cli.cmd_ingest(None), 0)
+                stdin.buffer.read.assert_not_called()
+                fetch.assert_not_called()
+
+    def test_no_mime_legacy_text_and_png(self):
+        self.assertEqual(self._run(raw=b"hello", state="")[1][0]["content"], "hello")
+        rc, calls, fetch = self._run(raw=PNG_RAW, state="", types=["image/png"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls[0]["kind"], "image")
+        fetch.assert_not_called()
+
+    def test_legacy_multiple_image_types_fall_back_to_stdin(self):
+        raw = b"GIF89a\x00"
+        with mock.patch.object(cli, "save_image_bytes", return_value="photo.png") as save:
+            rc, calls, fetch = self._run(raw=raw, state="", types=["image/png", "image/gif"])
+        self.assertEqual(rc, 0)
+        fetch.assert_called_once_with("image/png")
+        save.assert_called_once_with(raw)
+        self.assertEqual(calls[0]["kind"], "image")
+
+    def test_oversize_stdin_image_never_saved(self):
+        with mock.patch.object(cli, "_INGEST_MAX_BYTES", len(PNG_RAW) - 1), \
+                mock.patch.object(cli, "save_png_bytes") as save_png, \
+                mock.patch.object(cli, "save_image_bytes") as save_image:
+            for mime in ("image/png", "image/jpeg", ""):
+                rc, calls, _ = self._run(raw=PNG_RAW, mime=mime)
+                self.assertEqual((rc, calls), (0, []))
+            save_png.assert_not_called()
+            save_image.assert_not_called()
+
     def test_text_path_prefers_offered_image(self):
         rc, calls, fetch_mock = self._run(
             raw=b"alt text", mime="text/plain",
@@ -217,6 +313,33 @@ class IngestTest(unittest.TestCase):
         rc, calls, _ = self._run(raw=b"\xff\xfe\x00\x01", mime="")
         self.assertEqual(rc, 0)
         self.assertEqual(calls, [])
+
+    def test_binary_type_and_nul_not_saved_as_text(self):
+        for raw, mime, types in [
+                (b"opaque", "application/octet-stream", []),
+                (b"opaque", "application/x-custom", []),
+                (b"opaque", "", ["application/octet-stream"]),
+                (b"a\x00b", "text/plain", []), (b"a\x00b", "", [])]:
+            with self.subTest(raw=raw, mime=mime, types=types):
+                rc, calls, _ = self._run(raw=raw, mime=mime, types=types)
+                self.assertEqual((rc, calls), (0, []))
+
+    def test_oversize_text_truncated_before_ipc(self):
+        with mock.patch.object(cli.Config, "load") as load:
+            load.return_value.get.return_value = 1
+            rc, calls, _ = self._run(raw=b"a" * (1024 * 1024), mime="text/plain")
+        self.assertEqual(rc, 0)
+        self.assertLessEqual(len(calls[0]["content"].encode()), 1024)
+        self.assertIn("截断", calls[0]["content"])
+
+    def test_rejection_or_timeout_does_not_bypass_daemon(self):
+        for failure in ([{"ok": False}], cli.ipc.IpcError("timeout")):
+            with self.subTest(failure=failure), \
+                    mock.patch.object(cli, "open_store") as store, \
+                    mock.patch.object(cli, "_err"):
+                rc, _, _ = self._run(raw=b"test", ipc_side_effect=failure)
+                self.assertEqual(rc, 1)
+                store.assert_not_called()
 
     def test_fallback_store_when_daemon_down(self):
         def fail_call(request, timeout=5):
@@ -354,6 +477,18 @@ class GnomeShortcutTest(unittest.TestCase):
         self.assertNotIn(GNOME_CUSTOM0, sets[0][2])
         self.assertIn(custom1, sets[0][2])
         self.assertFalse(os.path.exists(self.backup_path))
+
+    def test_repeat_install_keeps_original_backup_and_failed_restore_can_retry(self):
+        backup = {"desktop": "gnome", "action": "created", "path": GNOME_CUSTOM0}
+        with mock.patch.object(cli, "_STATE_KEYS_BACKUP", self.backup_path), \
+                mock.patch.object(cli.cfg_mod, "state_dir", return_value=self.tmp.name), \
+                mock.patch.object(cli, "_gnome_custom_list", return_value=[GNOME_CUSTOM0]), \
+                mock.patch.object(cli, "_gsettings_set", return_value=False):
+            self.assertTrue(cli._save_shortcut_backup(backup))
+            self.assertTrue(cli._save_shortcut_backup(dict(backup, action="modified")))
+            self.assertEqual(cli._shortcut_remove_gnome(), 1)
+            with open(self.backup_path, encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh), backup)
 
     def test_cmd_shortcut_install_routes_gnome(self):
         args = SimpleNamespace(action="install")

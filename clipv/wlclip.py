@@ -13,9 +13,12 @@ Wayland 下普通应用无法直接监听全局选区，ClipV 通过
 """
 from __future__ import annotations
 
+import io
 import logging
+import select
 import shutil
 import subprocess
+import time
 from typing import List, Optional
 
 log = logging.getLogger("clipv.wlclip")
@@ -38,15 +41,32 @@ def wl_paste_path() -> Optional[str]:
     return shutil.which("wl-paste")
 
 
-def _run(args: List[str], timeout: float) -> Optional[bytes]:
+def _run(args: List[str], timeout: float, max_bytes: int) -> Optional[bytes]:
+    """限量读取管道；等待输出和进程退出共用同一个截止时间。"""
+    deadline = time.monotonic() + timeout
     try:
-        proc = subprocess.run(args, capture_output=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        log.debug("wl-paste 执行失败（%s）：%s", args[1:3], exc)
-        return None
-    if proc.returncode != 0:
-        return None
-    return proc.stdout
+        with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, bufsize=0) as proc:
+            try:
+                out = io.BytesIO()
+                poll = select.poll()
+                poll.register(proc.stdout, select.POLLIN)
+                while out.tell() <= max_bytes:
+                    left = deadline - time.monotonic()
+                    if left <= 0 or not poll.poll(left * 1000):
+                        return None
+                    chunk = proc.stdout.read(min(65536, max_bytes + 1 - out.tell()))
+                    if not chunk:
+                        if proc.wait(timeout=deadline - time.monotonic()) == 0:
+                            return out.getvalue()
+                        return None
+                    out.write(chunk)
+            finally:
+                if proc.returncode is None:
+                    proc.kill()  # 上下文退出时关闭管道并回收进程
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        log.debug("wl-paste 执行失败（%s）：%s", args[1], exc)
+    return None
 
 
 def list_types(wl_paste: Optional[str] = None) -> List[str]:
@@ -54,7 +74,7 @@ def list_types(wl_paste: Optional[str] = None) -> List[str]:
     exe = wl_paste or wl_paste_path()
     if not exe:
         return []
-    out = _run([exe, "--list-types"], _LIST_TIMEOUT)
+    out = _run([exe, "--list-types"], _LIST_TIMEOUT, 64 * 1024)
     if out is None:
         return []
     return [line.strip().lower()
@@ -86,12 +106,23 @@ def fetch(mime: str, wl_paste: Optional[str] = None,
     args = [exe, "--type", mime]
     if base.startswith("text/"):
         args.insert(1, "--no-newline")
-    out = _run(args, _FETCH_TIMEOUT)
-    if out is None or len(out) > max_bytes:
-        return None
-    return out
+    out = _run(args, _FETCH_TIMEOUT, max_bytes)
+    return out if out is not None and len(out) <= max_bytes else None
 
 
 def is_image_mime(mime: str) -> bool:
     base = (mime or "").split(";", 1)[0].strip().lower()
     return base.startswith("image/") and base != "image/svg+xml"
+
+
+def is_text_mime(mime: str) -> bool:
+    base = mime.split(";", 1)[0].strip().lower()
+    return base.startswith("text/") or base in (
+        "utf8_string", "string", "text", "compound_text", "application/json",
+        "application/xml", "x-special/gnome-copied-files")
+
+
+def is_sensitive_mime(mime: str) -> bool:
+    """兼容未设置 CLIPBOARD_STATE 的旧版 wl-paste。"""
+    return mime.split(";", 1)[0].strip().lower() in (
+        "x-kde-passwordmanagerhint", "application/x-kde-passwordmanagerhint")

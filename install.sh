@@ -7,6 +7,12 @@ set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="${HOME}/.local/bin"
+# 与 deb 入口保持一致；桌面依赖通常不在用户的虚拟环境中。
+PYTHON="${CLIPV_PYTHON:-/usr/bin/python3}"
+if ! "$PYTHON" -c 'import sys; sys.exit(sys.version_info < (3, 9))'; then
+    echo "需要 Python 3.9+，可用 CLIPV_PYTHON 指定解释器绝对路径。" >&2
+    exit 1
+fi
 
 echo "==> ClipV 安装脚本（开发模式）"
 echo "    项目目录：$PROJECT_DIR"
@@ -15,11 +21,11 @@ echo "    项目目录：$PROJECT_DIR"
 MISSING=()
 check_pkg() {
     local mod="$1" pkg="$2"
-    if ! python3 -c "import $mod" >/dev/null 2>&1; then
+    if ! "$PYTHON" -c "import $mod" >/dev/null 2>&1; then
         MISSING+=("$pkg")
     fi
 }
-python3 -c "import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk" \
+"$PYTHON" -c "import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk" \
     >/dev/null 2>&1 || MISSING+=("python3-gi gir1.2-gtk-3.0")
 check_pkg "cairo" "python3-gi-cairo"
 check_pkg "Xlib" "python3-xlib"
@@ -33,15 +39,13 @@ echo "==> 系统依赖检查通过（GTK3 / PyGObject / python-xlib）"
 
 # 2) 生成可执行入口：包装脚本直接调系统 python3（开发模式，源码即运行）
 mkdir -p "$BIN_DIR"
-if [ -e "$BIN_DIR/clipv" ] && [ ! -L "$BIN_DIR/clipv" ] \
-   && ! grep -q "ClipV" "$BIN_DIR/clipv" 2>/dev/null; then
+if [ -L "$BIN_DIR/clipv" ] || { [ -e "$BIN_DIR/clipv" ] && ! grep -q "ClipV 开发模式启动器" "$BIN_DIR/clipv" 2>/dev/null; }; then
     echo "警告：$BIN_DIR/clipv 已存在且不是本项目的入口，跳过创建" >&2
 else
-    cat > "$BIN_DIR/clipv" <<EOF
-#!/usr/bin/env bash
-# ClipV 开发模式启动器（源码目录：$PROJECT_DIR）
-exec env PYTHONPATH="$PROJECT_DIR\${PYTHONPATH:+:\$PYTHONPATH}" python3 -m clipv "\$@"
-EOF
+    {
+        printf '%s\n' '#!/usr/bin/env bash' '# ClipV 开发模式启动器'
+        printf 'exec env PYTHONPATH=%q"${PYTHONPATH:+:$PYTHONPATH}" %q -m clipv "$@"\n' "$PROJECT_DIR" "$PYTHON"
+    } > "$BIN_DIR/clipv"
     chmod +x "$BIN_DIR/clipv"
     echo "==> 已创建入口：$BIN_DIR/clipv"
 fi
@@ -57,4 +61,4 @@ echo "    clipv shortcut install    # 绑定全局快捷键（如已被占用会
 echo "    clipv autostart enable    # 登录自启动"
 echo "    clipv                     # 呼出面板"
 echo
-echo "生产安装（deb 包）：bash packaging/build_deb.sh && sudo dpkg -i dist/*.deb"
+echo "生成 deb：bash packaging/build_deb.sh；只安装该命令输出的对应版本。"

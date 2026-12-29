@@ -111,6 +111,18 @@ class ImageStoreTest(unittest.TestCase):
         self.assertIsNone(save_image_file(broken))
         self.assertIsNone(save_image_file(os.path.join(self.tmp.name, "no.png")))
 
+    def test_private_atomic_writes_and_gc_grace(self):
+        path = save_pixbuf_as_png(_make_pixbuf(9, 5))
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        extra = os.path.join(images_dir(), "unmanaged.png")
+        with open(extra, "wb") as f:
+            f.write(b"unrelated")
+        gc_orphan_images(self.store, grace_seconds=15)
+        self.assertTrue(os.path.exists(path))
+        gc_orphan_images(self.store)
+        self.assertFalse(os.path.exists(path))
+        self.assertTrue(os.path.exists(extra))
+
     def test_gc_orphan_images(self):
         referenced = save_pixbuf_as_png(_make_pixbuf(8, 8, 0xFF0000FF))
         orphan = save_pixbuf_as_png(_make_pixbuf(8, 8, 0x0000FFFF))

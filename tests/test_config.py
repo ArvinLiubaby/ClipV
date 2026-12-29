@@ -4,9 +4,10 @@ import os
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
-from clipv.config import (Config, ConfigError, DEFAULTS, format_hotkey,
-                          parse_hotkey, socket_path)
+from clipv.config import (Config, ConfigError, DEFAULTS, config_dir, ensure_dir,
+                          format_hotkey, parse_hotkey, socket_path)
 
 
 class HotkeyParseTest(unittest.TestCase):
@@ -82,6 +83,79 @@ class ConfigFileTest(unittest.TestCase):
         cfg = Config.load(self.path)
         self.assertTrue(cfg.load_error)
         self.assertEqual(cfg.get("history.max_items"), DEFAULTS["history"]["max_items"])
+
+    def test_invalid_section_and_fields_use_defaults(self):
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump({"ui": 1, "history": {"max_items": None, "max_item_kb": 23},
+                       "paste": {"auto_paste": "false"}, "plugin": {"x": 3}}, f)
+        cfg = Config.load(self.path)
+        self.assertTrue(cfg.load_error)
+        self.assertEqual(cfg.get("ui.theme"), "auto")
+        self.assertIs(cfg.get("paste.auto_paste"), False)
+        self.assertEqual(cfg.get("history.max_items"), 100)
+        self.assertEqual(cfg.get("history.max_item_kb"), 23)
+        self.assertEqual(cfg.get("plugin.x"), 3)
+        for invalid in (True, -5, [], 0.5, float("inf")):
+            with self.assertRaises(ConfigError):
+                cfg.set("history.max_items", invalid)
+
+    def test_bad_reload_preserves_live_values_and_does_not_overwrite_file(self):
+        cfg = Config.load(self.path)
+        cfg.set("paste.auto_paste", False)
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write('{"history":null}')
+        cfg.loaded_mtime = 0
+        self.assertFalse(cfg.reload_if_changed())
+        self.assertTrue(cfg.load_error)
+        self.assertFalse(cfg.get("paste.auto_paste"))
+        with open(self.path, encoding="utf-8") as f:
+            self.assertIsNone(json.load(f)["history"])
+
+    def test_save_failure_rolls_back_and_keeps_shared_directory_mode(self):
+        os.chmod(self.tmp.name, 0o750)
+        cfg = Config.load(self.path)
+        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(self.tmp.name).st_mode & 0o777, 0o750)
+        with patch("clipv.config.os.replace", side_effect=OSError("mock")):
+            with self.assertRaises(OSError):
+                cfg.set("history.max_items", 500)
+        self.assertEqual(cfg.get("history.max_items"), 100)
+        self.assertEqual(os.listdir(self.tmp.name), ["config.json"])
+        self.assertEqual(Config.load(self.path).get("history.max_items"), 100)
+
+    def test_private_directory_and_untrusted_old_tmp(self):
+        with patch.dict(os.environ, XDG_CONFIG_HOME=self.tmp.name):
+            os.mkdir(config_dir())
+            os.chmod(config_dir(), 0o755)
+            ensure_dir(config_dir())
+            self.assertEqual(os.stat(config_dir()).st_mode & 0o777, 0o700)
+        victim = os.path.join(self.tmp.name, "victim")
+        with open(victim, "w", encoding="utf-8") as f:
+            f.write("保留")
+        os.symlink(victim, self.path + ".tmp")
+        Config.load(self.path).set("paste.auto_paste", "false")
+        self.assertIs(Config.load(self.path).get("paste.auto_paste"), False)
+        with open(victim, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "保留")
+
+    def test_corrupt_input_and_recovery(self):
+        cfg = Config.load(self.path)
+        cfg.set("ui.theme", "dark")
+        for raw in (b"\xff", b"[" * 2000, b'{"storage":{"path":"\\ud800"}}',
+                    b'{"history":{"max_items":1e999}}', b'{"paste":{"auto_paste":"maybe"}}'):
+            with self.subTest(raw=raw[:60]):
+                with open(self.path, "wb") as f:
+                    f.write(raw)
+                stamp = cfg.loaded_mtime + 1
+                os.utime(self.path, (stamp, stamp))
+                self.assertFalse(cfg.reload_if_changed())
+                self.assertTrue(cfg.load_error)
+                self.assertEqual(cfg.get("ui.theme"), "dark")
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write('{"ui":{"theme":"light"}}')
+        self.assertTrue(cfg.reload_if_changed())
+        self.assertFalse(cfg.load_error)
+        self.assertEqual(cfg.get("ui.theme"), "light")
 
     def test_db_path_follows_storage_setting(self):
         cfg = Config.load(self.path)

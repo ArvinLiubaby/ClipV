@@ -53,7 +53,11 @@ def paste_ctrl_v(session: SessionInfo, x11=None) -> PasteResult:
             return PasteResult(True, "ydotool", "ydotool（旧版语法）注入成功")
     wtype = session.tool_path("wtype")
     if wtype:
-        if _run([wtype, "-M", "ctrl", "v", "-m", "ctrl"]):
+        # 显式发送按键并释放修饰键。保留末尾 Control_L 键映射：在部分
+        # GTK3 + wlroots 组合中，反查虚拟键盘最后一个键码会遗漏该键；
+        # 仅映射 v 时虽然能收到事件，却不会触发目标控件的 paste-clipboard。
+        if _run([wtype, "-s", "60", "-M", "ctrl", "-k", "v", "-m", "ctrl",
+                 "-p", "Control_L", "-s", "30"]):
             return PasteResult(True, "wtype", "wtype 注入成功")
     return PasteResult(False, "", "Wayland 下需安装 ydotool（推荐）或 wtype 且合成器支持")
 
@@ -62,9 +66,14 @@ def describe_paste_methods(session: SessionInfo) -> List[Tuple[str, bool, str]]:
     """供 doctor 展示：(方式, 是否可用, 说明)。"""
     items: List[Tuple[str, bool, str]] = []
     if session.is_x11:
-        items.append(("XTest（内置）", True, "python-xlib XTest 扩展，无需额外安装"))
+        try:
+            from Xlib.ext import xtest  # noqa: F401
+            available = True
+        except ImportError:
+            available = False
+        items.append(("XTest（内置）", available, "需要 python-xlib 和可用的 XTest 扩展"))
         items.append(("xdotool", session.has_tool("xdotool"),
-                      "可选兜底，未安装不影响" if not session.has_tool("xdotool") else "已安装"))
+                      "可选兜底，仍需 X11 连接确认目标窗口"))
     elif session.is_wayland:
         items.append(("ydotool", session.has_tool("ydotool"),
                       "需安装并运行 ydotoold；支持 GNOME/KDE/wlroots"))

@@ -11,17 +11,18 @@ import ast
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
 from typing import Any, Dict, List, Optional
 
 from . import __app_name__, __version__, config as cfg_mod, ipc, wlclip
-from .config import Config, ConfigError, default_db_path
+from .config import Config, ConfigError
 from .images import (IMAGE_KIND, gc_orphan_images, is_image_path, png_size,
                      save_image_bytes, save_image_file, save_png_bytes,
                      uri_to_path)
-from .store import Store, open_store
+from .store import open_store
 from .util import relative_time, setup_logging, truncate_text
 
 # ---------------------------------------------------------------- 工具
@@ -109,9 +110,10 @@ def cmd_list(args) -> int:
     config = Config.load()
     store = open_store(config)
     try:
-        entries = store.list(query=args.query)
-        if args.limit:
-            entries = entries[: args.limit]
+        if args.limit < 0:
+            _err("条数不能为负数")
+            return 1
+        entries = store.list(query=args.query, limit=args.limit)
         if args.json:
             print(json.dumps([
                 {"id": e.id, "kind": e.kind, "content": e.content,
@@ -170,14 +172,16 @@ def cmd_clear(args) -> int:
 
 
 def cmd_add(args) -> int:
+    config = Config.load()
+    max_bytes = config.get("history.max_item_kb") * 1024
     if args.text is not None:
         content = args.text
     else:
-        raw = sys.stdin.buffer.read()
+        raw = sys.stdin.buffer.read(max_bytes + 4)
         content = raw.decode("utf-8", errors="replace")
-    content = content.rstrip("\n")
-    if not content.strip():
-        _err("内容为空，未添加")
+    content = truncate_text(content.rstrip("\n"), max_bytes)
+    if not content.strip() or "\x00" in content:
+        _err("内容为空或包含二进制数据，未添加")
         return 1
     try:
         resp = ipc.call({"cmd": "add", "content": content,
@@ -185,13 +189,8 @@ def cmd_add(args) -> int:
         return 0 if resp.get("ok") else _fail(resp)
     except ipc.IpcNotRunning:
         pass
-    config = Config.load()
     store = open_store(config)
     try:
-        max_bytes = int(config.get("history.max_item_kb")) * 1024
-        raw = content.encode("utf-8", errors="replace")
-        if len(raw) > max_bytes:
-            content = raw[:max_bytes].decode("utf-8", errors="ignore")
         store.add(content, source_app="cli")
     finally:
         store.close()
@@ -217,15 +216,17 @@ def _ingest_capture(mime: str, raw: bytes):
     if wlclip.is_image_mime(mime):
         saved = save_image_bytes(raw)
         return (IMAGE_KIND, saved) if saved else None
+    if base and not wlclip.is_text_mime(base):
+        return None
+    if b"\0" in raw:
+        # 老版 wl-paste 无 MIME 时，GIF、BMP 等二进制也可能恰好是合法 UTF-8。
+        saved = save_image_bytes(raw) if not base else None
+        return (IMAGE_KIND, saved) if saved else None
     try:
-        text = raw.decode("utf-8")
+        text = raw.decode("utf-8", errors="replace" if base else "strict")
     except UnicodeDecodeError:
-        if base.startswith("text/"):
-            text = raw.decode("utf-8", errors="replace")
-        else:
-            # 老版 wl-paste 不提供 CLIPBOARD_TYPE 时，未标注的二进制按图片尝试
-            saved = save_image_bytes(raw)
-            return (IMAGE_KIND, saved) if saved else None
+        saved = save_image_bytes(raw)
+        return (IMAGE_KIND, saved) if saved else None
     if not text.strip():
         return None
     path = uri_to_path(text)
@@ -238,19 +239,26 @@ def _ingest_capture(mime: str, raw: bytes):
 
 def _submit_ingest(kind: str, content: str) -> None:
     """把采集结果提交给守护进程；守护进程未运行时直接写存储。"""
+    config = None
+    # 小文本交由守护进程按配置裁剪；大文本在序列化前截断，避免超大 IPC 请求。
+    if kind == "text" and len(content) > 128 * 1024:
+        config = Config.load()
+        content = truncate_text(content, config.get("history.max_item_kb") * 1024)
     try:
         resp = ipc.call({"cmd": "add", "content": content, "kind": kind},
                         timeout=5)
-        if resp.get("ok"):
-            return
-    except ipc.IpcError:
+    except ipc.IpcNotRunning:
         pass
-    config = Config.load()
+    else:
+        if not resp.get("ok"):
+            raise ipc.IpcError("守护进程拒绝采集请求")
+        return
+    if config is None:
+        config = Config.load()
+        if kind == "text":
+            content = truncate_text(content, config.get("history.max_item_kb") * 1024)
     store = open_store(config)
     try:
-        if kind == "text":
-            max_bytes = int(config.get("history.max_item_kb")) * 1024
-            content = truncate_text(content, max_bytes)
         store.add(content, kind=kind)
     finally:
         store.close()
@@ -265,27 +273,38 @@ def cmd_ingest(_args) -> int:
     - 若选区同时提供图片（如浏览器"复制图片"也带文本），优先补读图片；
     - 图片字节流走图片仓库（png 直存/其余转 png），文本走原逻辑。
     """
+    state = os.environ.get("CLIPBOARD_STATE", "").strip().lower()
+    mime = os.environ.get("CLIPBOARD_TYPE", "").strip()
+    if state not in ("", "data") or wlclip.is_sensitive_mime(mime):
+        return 0
+    image = wlclip.is_image_mime(mime)
+    types = [] if image and state else wlclip.list_types()
+    if any(wlclip.is_sensitive_mime(t) for t in types):
+        return 0
+
+    image_mime = None if image else wlclip.preferred_image_mime(types)
+    text = wlclip.is_text_mime(mime) if mime else (
+        not types or any(wlclip.is_text_mime(t) for t in types))
+    if not (image or image_mime or text):
+        return 0
     try:
         raw = sys.stdin.buffer.read(_INGEST_MAX_BYTES + 1)
     except (OSError, ValueError):
         raw = b""
-    state = os.environ.get("CLIPBOARD_STATE", "data").strip().lower()
-    if state in ("sensitive", "nil"):
-        return 0
-    mime = (os.environ.get("CLIPBOARD_TYPE") or "").strip()
-    base = mime.split(";", 1)[0].strip().lower()
     if len(raw) > _INGEST_MAX_BYTES:
-        if wlclip.is_image_mime(mime):
-            return 0   # 图片超限拒绝，避免写入截断损坏的 PNG
-        raw = raw[:_INGEST_MAX_BYTES]   # 文本随后由 max_item_kb 截断
+        if not wlclip.is_text_mime(mime):
+            return 0  # 无 MIME 时也可能是图片，绝不把截断的字节交给图片仓库
+        raw = raw[:_INGEST_MAX_BYTES]
 
     capture = None
-    if not base.startswith("image/"):
-        image_mime = wlclip.preferred_image_mime(wlclip.list_types())
-        if image_mime:
-            data = wlclip.fetch(image_mime)
-            if data:
-                capture = _ingest_capture(image_mime, data)
+    if not mime and raw.startswith(wlclip.PNG_SIGNATURE):
+        mime = "image/png"  # 已有完整 PNG，不必重复拉取
+    elif image_mime:
+        data = wlclip.fetch(image_mime)
+        if data:
+            capture = _ingest_capture(image_mime, data)
+        if not mime and not text:
+            mime = "image/*"  # 只知道是图片；stdin 格式可能不同于首选格式
     if capture is None:
         capture = _ingest_capture(mime, raw)
     if capture is None:
@@ -451,7 +470,8 @@ def _hotkey_to_gsettings(hotkey: str) -> str:
     mods, key = cfg_mod.parse_hotkey(hotkey)
     order = [("<Super>", "super"), ("<Ctrl>", "ctrl"), ("<Alt>", "alt"),
              ("<Shift>", "shift")]
-    return "".join(token for token, mod in order if mod in mods) + key
+    key_name = key.upper() if len(key) > 1 else key
+    return "".join(token for token, mod in order if mod in mods) + key_name
 
 
 # ---------------------------------------------------------------- GNOME 快捷键
@@ -480,16 +500,16 @@ def _gnome_entry_schema(path: str) -> str:
 
 
 def _gnome_custom_list() -> List[str]:
-    value = _gsettings_get(_GNOME_MEDIA_SCHEMA, _GNOME_KEYBINDINGS_KEY) or []
-    if isinstance(value, str):
-        value = [value]
-    return [p for p in value if isinstance(p, str) and p]
+    value = _gsettings_get(_GNOME_MEDIA_SCHEMA, _GNOME_KEYBINDINGS_KEY)
+    if not isinstance(value, list) or not all(isinstance(p, str) and p for p in value):
+        raise ConfigError("无法读取 GNOME 快捷键列表，已停止写入")
+    return value
 
 
 def _binding_matches(binding: Any, binding_text: str) -> bool:
     if isinstance(binding, (list, tuple)):
         return binding_text in binding
-    return isinstance(binding, str) and binding_text in binding
+    return isinstance(binding, str) and binding_text == binding
 
 
 def _reload_cinnamon_customs() -> bool:
@@ -542,7 +562,11 @@ def de_binds_toggle(hotkey: str) -> bool:
                 return True
         return False
     if _is_gnome_desktop(desktop):
-        for path in _gnome_custom_list():
+        try:
+            paths = _gnome_custom_list()
+        except ConfigError:
+            return False
+        for path in paths:
             schema_path = _gnome_entry_schema(path)
             binding = _gsettings_get(schema_path, "binding")
             if not _binding_matches(binding, binding_text):
@@ -553,12 +577,32 @@ def de_binds_toggle(hotkey: str) -> bool:
     return False
 
 
+def _save_shortcut_backup(backup: Dict[str, Any]) -> bool:
+    """重复安装或改键不覆盖第一次绑定前的状态。"""
+    cfg_mod.ensure_dir(cfg_mod.state_dir())
+    if os.path.exists(_STATE_KEYS_BACKUP):
+        try:
+            with open(_STATE_KEYS_BACKUP, encoding="utf-8") as fh:
+                previous = json.load(fh)
+        except (OSError, ValueError):
+            previous = None
+        if (isinstance(previous, dict) and previous.get("action") in ("created", "modified")
+                and all(previous.get(k) == backup.get(k) for k in ("desktop", "idx", "path"))):
+            return True
+        _err("已有其他或损坏的快捷键备份，请先检查备份再绑定")
+        return False
+    with open(_STATE_KEYS_BACKUP, "x", encoding="utf-8") as fh:
+        json.dump(backup, fh, ensure_ascii=False, indent=2)
+    return True
+
+
 def _shortcut_install_cinnamon(hotkey: str, command: str) -> int:
     schema = "org.cinnamon.desktop.keybindings"
     binding_text = _hotkey_to_gsettings(hotkey)
-    custom_list = _gsettings_get(schema, "custom-list") or []
-    if isinstance(custom_list, str):
-        custom_list = [custom_list]
+    custom_list = _gsettings_get(schema, "custom-list")
+    if not isinstance(custom_list, list) or not all(isinstance(i, str) for i in custom_list):
+        _err("无法读取 Cinnamon 快捷键列表，已停止写入")
+        return 1
 
     def entry_path(idx: str) -> str:
         return (f"org.cinnamon.desktop.keybindings.custom-keybinding:"
@@ -575,7 +619,10 @@ def _shortcut_install_cinnamon(hotkey: str, command: str) -> int:
         if isinstance(binding, list) and binding_text in binding:
             existing_same_binding = idx
 
-    target_idx = existing_same_command or existing_same_binding
+    if existing_same_binding and existing_same_binding != existing_same_command:
+        _err("组合键已绑定其他命令，未覆盖。请先在系统设置中更改冲突的绑定。")
+        return 1
+    target_idx = existing_same_command
     if target_idx is None:
         used = {int(i.replace("custom", "")) for i in custom_list
                 if i.startswith("custom") and i[6:].isdigit()}
@@ -583,9 +630,6 @@ def _shortcut_install_cinnamon(hotkey: str, command: str) -> int:
         while n in used:
             n += 1
         target_idx = f"custom{n}"
-        new_list = list(custom_list) + [target_idx]
-        if not _gsettings_set(schema, "custom-list", repr(new_list)):
-            return 1
         backup = {"desktop": "cinnamon", "action": "created", "idx": target_idx}
     else:
         backup = {
@@ -594,13 +638,13 @@ def _shortcut_install_cinnamon(hotkey: str, command: str) -> int:
             "binding": _gsettings_get(entry_path(target_idx), "binding"),
             "command": _gsettings_get(entry_path(target_idx), "command"),
         }
-    cfg_mod.ensure_dir(cfg_mod.state_dir())
-    with open(_STATE_KEYS_BACKUP, "w", encoding="utf-8") as fh:
-        json.dump(backup, fh, ensure_ascii=False, indent=2)
-
+    if not _save_shortcut_backup(backup):
+        return 1
     ok = (_gsettings_set(entry_path(target_idx), "name", "'ClipV 剪贴板历史'")
           and _gsettings_set(entry_path(target_idx), "binding", repr([binding_text]))
-          and _gsettings_set(entry_path(target_idx), "command", f"'{command} toggle'"))
+          and _gsettings_set(entry_path(target_idx), "command", _gvariant_str(f"{command} toggle")))
+    if ok and backup["action"] == "created":
+        ok = _gsettings_set(schema, "custom-list", repr(custom_list + [target_idx]))
     if not ok:
         _err("写入 Cinnamon 快捷键失败")
         return 1
@@ -618,7 +662,9 @@ def _shortcut_remove_cinnamon() -> int:
     except (OSError, json.JSONDecodeError):
         _err("没有可还原的快捷键备份（仅支持还原本工具修改的绑定）")
         return 1
-    if backup.get("desktop") != "cinnamon":
+    if (not isinstance(backup, dict) or backup.get("desktop") != "cinnamon"
+            or backup.get("action") not in ("created", "modified")
+            or not isinstance(backup.get("idx"), str) or not backup["idx"]):
         _err("备份不属于当前桌面环境")
         return 1
     schema = "org.cinnamon.desktop.keybindings"
@@ -626,16 +672,19 @@ def _shortcut_remove_cinnamon() -> int:
              f"/org/cinnamon/desktop/keybindings/custom-keybindings/"
              f"{backup['idx']}/")
     if backup.get("action") == "created":
-        custom_list = _gsettings_get(schema, "custom-list") or []
-        if isinstance(custom_list, str):
-            custom_list = [custom_list]
+        custom_list = _gsettings_get(schema, "custom-list")
+        if not isinstance(custom_list, list):
+            _err("无法读取 Cinnamon 快捷键列表，已保留备份")
+            return 1
         new_list = [i for i in custom_list if i != backup["idx"]]
-        _gsettings_set(schema, "custom-list", repr(new_list))
+        ok = _gsettings_set(schema, "custom-list", repr(new_list))
     else:
-        _gsettings_set(entry, "name", repr(backup.get("name") or ""))
-        _gsettings_set(entry, "binding", repr(backup.get("binding") or []))
-        _gsettings_set(entry, "command", repr(backup.get("command") or ""))
-    _reload_cinnamon_customs()
+        ok = (_gsettings_set(entry, "name", repr(backup.get("name") or ""))
+              and _gsettings_set(entry, "binding", repr(backup.get("binding") or []))
+              and _gsettings_set(entry, "command", repr(backup.get("command") or "")))
+    if not ok or not _reload_cinnamon_customs():
+        _err("还原失败，已保留快捷键备份")
+        return 1
     os.unlink(_STATE_KEYS_BACKUP)
     print("快捷键绑定已还原")
     return 0
@@ -657,7 +706,10 @@ def _shortcut_install_gnome(hotkey: str, command: str) -> int:
         if _binding_matches(binding, binding_text):
             existing_same_binding = path
 
-    target_path = existing_same_command or existing_same_binding
+    if existing_same_binding and existing_same_binding != existing_same_command:
+        _err("组合键已绑定其他命令，未覆盖。请先在系统设置中更改冲突的绑定。")
+        return 1
+    target_path = existing_same_command
     if target_path is None:
         used = set()
         for path in custom_list:
@@ -668,11 +720,6 @@ def _shortcut_install_gnome(hotkey: str, command: str) -> int:
         while n in used:
             n += 1
         target_path = f"{_GNOME_CUSTOM_ROOT}custom{n}/"
-        new_list = list(custom_list) + [target_path]
-        if not _gsettings_set(_GNOME_MEDIA_SCHEMA, _GNOME_KEYBINDINGS_KEY,
-                              repr(new_list)):
-            _err("写入 GNOME 自定义快捷键列表失败")
-            return 1
         backup = {"desktop": "gnome", "action": "created", "path": target_path}
     else:
         entry = _gnome_entry_schema(target_path)
@@ -682,15 +729,16 @@ def _shortcut_install_gnome(hotkey: str, command: str) -> int:
             "binding": _gsettings_get(entry, "binding"),
             "command": _gsettings_get(entry, "command"),
         }
-    cfg_mod.ensure_dir(cfg_mod.state_dir())
-    with open(_STATE_KEYS_BACKUP, "w", encoding="utf-8") as fh:
-        json.dump(backup, fh, ensure_ascii=False, indent=2)
-
+    if not _save_shortcut_backup(backup):
+        return 1
     entry = _gnome_entry_schema(target_path)
     ok = (_gsettings_set(entry, "name", _gvariant_str("ClipV 剪贴板历史"))
           and _gsettings_set(entry, "binding", _gvariant_str(binding_text))
           and _gsettings_set(entry, "command",
                              _gvariant_str(f"{command} toggle")))
+    if ok and backup["action"] == "created":
+        ok = _gsettings_set(_GNOME_MEDIA_SCHEMA, _GNOME_KEYBINDINGS_KEY,
+                            repr(custom_list + [target_path]))
     if not ok:
         _err("写入 GNOME 快捷键失败")
         return 1
@@ -706,22 +754,23 @@ def _shortcut_remove_gnome() -> int:
     except (OSError, json.JSONDecodeError):
         _err("没有可还原的快捷键备份（仅支持还原本工具修改的绑定）")
         return 1
-    if backup.get("desktop") != "gnome":
+    if (not isinstance(backup, dict) or backup.get("desktop") != "gnome"
+            or backup.get("action") not in ("created", "modified")
+            or not isinstance(backup.get("path"), str) or not backup["path"].startswith("/")):
         _err("备份不属于当前桌面环境")
         return 1
     path = backup.get("path", "")
     if backup.get("action") == "created":
         new_list = [p for p in _gnome_custom_list() if p != path]
-        _gsettings_set(_GNOME_MEDIA_SCHEMA, _GNOME_KEYBINDINGS_KEY,
-                       repr(new_list))
+        ok = _gsettings_set(_GNOME_MEDIA_SCHEMA, _GNOME_KEYBINDINGS_KEY,
+                            repr(new_list))
     else:
         entry = _gnome_entry_schema(path)
-        _gsettings_set(entry, "name",
-                       _gvariant_str(str(backup.get("name") or "")))
-        _gsettings_set(entry, "binding",
-                       _gvariant_str(str(backup.get("binding") or "")))
-        _gsettings_set(entry, "command",
-                       _gvariant_str(str(backup.get("command") or "")))
+        ok = all(_gsettings_set(entry, key, _gvariant_str(str(backup.get(key) or "")))
+                 for key in ("name", "binding", "command"))
+    if not ok:
+        _err("还原失败，已保留快捷键备份")
+        return 1
     os.unlink(_STATE_KEYS_BACKUP)
     print("快捷键绑定已还原")
     return 0
@@ -815,7 +864,7 @@ def _doctor_hotkey(daemon_ok: bool, session=None) -> None:
                 print(f"  ✓ 全局热键 {hotkey}：守护进程已注册")
             elif owner == "conflict" or data.get("hotkey_conflict"):
                 print(f"  ⚠ 全局热键 {hotkey}：注册失败（被其他程序占用）")
-                print("    建议：clipv shortcut install（自动重绑）")
+                print("    先解除冲突或换键，再按需运行 clipv shortcut install")
             elif owner == "de-unbound":
                 print(f"  – 全局热键 {hotkey}：当前 Wayland 会话无法自主注册")
                 print("    建议：clipv shortcut install（GNOME/Cinnamon 可自动绑定；"
@@ -840,6 +889,10 @@ def _doctor_hotkey(daemon_ok: bool, session=None) -> None:
         return
     try:
         from .x11util import HotkeyConflict, X11, X11Unavailable
+    except ImportError:
+        print(f"  – 全局热键 {hotkey}：未安装 python-xlib，需桌面绑定 `clipv toggle`")
+        return
+    try:
         x = X11()
         try:
             x.grab_hotkey(hotkey)
@@ -875,11 +928,14 @@ def cmd_doctor(_args) -> int:
     print()
 
     running = _daemon_running()
+    data = {}
     if running:
         try:
             data = ipc.call({"cmd": "status"}, timeout=3).get("data", {})
             print(f"守护进程：✓ 运行中（pid={data.get('pid', '?')}，"
                   f"面板{'显示' if data.get('panel_visible') else '隐藏'}）")
+            if data.get("version") != __version__:
+                print("  提示：常驻进程与当前命令版本不同，请退出旧进程后重新启动 ClipV。")
         except ipc.IpcError:
             print("守护进程：✓ 运行中")
     else:
@@ -904,17 +960,22 @@ def cmd_doctor(_args) -> int:
     _doctor_hotkey(running, session)
 
     if session.is_x11:
-        print("剪贴板监听：✓ X11 GTK owner-change 信号（含来源应用/忽略列表）")
+        if running and data.get("watch_running"):
+            print("剪贴板监听：✓ X11 GTK owner-change 信号已连接")
+        else:
+            print("剪贴板监听：X11 使用 GTK owner-change 信号（实际状态未确认）")
     elif session.is_wayland:
         if not session.has_tool("wl-paste"):
             print("剪贴板监听：✗ 未安装 wl-clipboard"
                   "（sudo apt install wl-clipboard）")
+        elif data.get("watch_running") is True:
+            print("剪贴板监听：✓ wl-paste --watch 进程运行中（文本 + 图片）")
+        elif data.get("watch_running") is False and session.wl_data_control:
+            print("剪贴板监听：⚠ 监听进程未运行，请检查合成器协议支持与守护进程日志")
         elif session.wl_data_control:
-            print("剪贴板监听：✓ wl-paste --watch（文本 + 图片；"
-                  "合成器支持 data-control）")
+            print("剪贴板监听：wl-paste 探测通过，需启动守护进程确认后台监听")
         else:
-            print("剪贴板监听：⚠ 降级——合成器不支持 data-control，后台无法监听")
-            print("  说明：旧版 GNOME 等环境需登录 X11 会话，或等待合成器支持")
+            print("剪贴板监听：⚠ 探测未通过，检查 Wayland 连接及合成器的 data-control 支持")
     else:
         print("剪贴板监听：✗ 无图形会话")
 
@@ -1032,7 +1093,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         "version": cmd_version,
         "_ingest": cmd_ingest,
     }
-    return handlers[command](args)
+    try:
+        return handlers[command](args)
+    except (ipc.IpcError, ConfigError, sqlite3.Error, OSError) as exc:
+        _err(str(exc))
+        return 1
 
 
 if __name__ == "__main__":

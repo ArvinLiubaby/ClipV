@@ -129,7 +129,11 @@ class CaptureLogicTest(unittest.TestCase):
         self.assertEqual((cap.kind, cap.content), ("text", "回退文本"))
 
     def test_jpeg_target_decoded_to_png(self):
-        ok, buf = _pixbuf(20, 12, 0xCC3333FF).save_to_bufferv("jpeg", [], [])
+        # JPEG 没有透明通道，使用真实 RGB 输入，兼容严格校验格式的编码器。
+        rgb = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, 20, 12)
+        rgb.fill(0xCC3333FF)
+        ok, buf = rgb.save_to_bufferv("jpeg", [], [])
+        self.assertTrue(ok)
         reader = FakeReader(["TARGETS", "image/jpeg"],
                             {"image/jpeg": _bytes_of(buf)})
         cap = ClipboardMonitor._capture_from_reader(reader)
@@ -155,6 +159,28 @@ class CaptureLogicTest(unittest.TestCase):
         reader = FakeReader(["TARGETS", "STRING"], {"STRING": b"caf\xe9"})
         cap = ClipboardMonitor._capture_from_reader(reader)
         self.assertEqual(cap.content, "café")
+
+    def test_sensitive_hint_rejected_before_read(self):
+        reader = FakeReader(["x-kde-passwordManagerHint", "UTF8_STRING"],
+                            {"UTF8_STRING": b"ignored"})
+        self.assertIsNone(ClipboardMonitor._capture_from_reader(reader))
+        self.assertEqual(reader.fetched, [])
+
+    def test_interrupted_incr_does_not_return_partial_image(self):
+        from unittest.mock import Mock
+        from types import SimpleNamespace
+        reader = object.__new__(x11clip.ClipboardReader)
+        reader.chunk_timeout = 1
+        reader.total_timeout = 2
+        reader.max_bytes = 100
+        reader._display = Mock()
+        reader._win = Mock()
+        reader._win.get_full_property.return_value = SimpleNamespace(value=b"partial")
+        reader._wait_property_new = Mock(side_effect=[True, False])
+        self.assertIsNone(reader._read_incr(1))
+        reader._wait_property_new = Mock(return_value=True)
+        reader.max_bytes = 3
+        self.assertIsNone(reader._read_incr(1))
 
     def test_no_targets_or_empty(self):
         self.assertIsNone(
