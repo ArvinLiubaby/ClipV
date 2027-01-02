@@ -3,7 +3,7 @@
 # ClipV deb 打包脚本（v2：GTK3 系统 Python 包模式）
 # -----------------------------------------------------------------------------
 # 用法：  packaging/build_deb.sh
-# 产物：  dist/clipv_<版本>_all.deb（预期 <100KB）
+# 产物：  dist/clipv_<版本>_all.deb（仅代码与文档，依赖由系统安装）
 #
 # 设计说明：
 #   * ClipV 只面向 Linux 桌面，GUI 栈直接使用发行版系统包
@@ -11,8 +11,7 @@
 #     deb 内只有纯 Python 源码（Architecture: all），无 venv、无 Qt。
 #   * 对比：Qt 系（PySide6/PyQt6）自包含方案体积硬下限 20~30MB
 #     （libQt6Core/Gui/Widgets + ICU 数据），GTK3 方案小两个数量级。
-#   * 依赖声明固定五项：python3, python3-gi, gir1.2-gtk-3.0,
-#     python3-gi-cairo, python3-xlib（X11 热键/粘贴）。
+#   * 使用系统 Python、GTK3、python-xlib 与 python3-nacl / python3-pil（备份和图片校验）。
 #   * 无需 root 构建：dpkg-deb --root-owner-group 将文件属主置为 root:root。
 #   * 构建目录位于原生文件系统（/tmp）：若项目盘为 NTFS/exFAT（fuseblk），
 #     chmod 会失效导致 deb 内文件权限异常；产物最后拷贝回 dist/。
@@ -113,6 +112,10 @@ chmod 644 "$ROOT/usr/share/doc/$PKG_NAME/LICENSE"
 {
     echo "$PKG_NAME ($VERSION) unstable; urgency=low"
     echo
+    echo "  * 2.7.0：可选保留周期和图片容量、用量统计、加密备份与恢复到新库。"
+    echo "  * 2.6.0：分组片段、内容分类、组合搜索、批量合并与文本转换。"
+    echo "  * 2.5.0：紧凑布局、设置中心、隐私暂停、全文及图片预览、撤销。"
+    echo "  * 2.4.1：保护搜索编辑和清空操作、自动粘贴及跨库图片，缩短采集延时。"
     echo "  * 2.4.0：原生明暗主题与分类筛选、视口渲染、长文本搜索和回贴防误触；"
     echo "    Wayland 文本与图片、GNOME 快捷键；加强配置、图片文件和 IPC 可靠性。"
     echo "  * 2.3.2：Logo 与角标同源风格——图标改为深蓝绿渐变底 + 顶部翠绿"
@@ -157,7 +160,7 @@ Version: $VERSION
 Architecture: $ARCH
 Maintainer: arvin <arvin@localhost>
 Installed-Size: $INSTALLED_KB
-Depends: python3 (>= 3.9), python3-gi, gir1.2-gtk-3.0, python3-gi-cairo, python3-xlib
+Depends: python3 (>= 3.9), python3-gi, gir1.2-gtk-3.0, python3-gi-cairo, python3-xlib, python3-nacl (>= 1.5), python3-pil
 Recommends: libnotify-bin
 Suggests: wl-clipboard, wtype, ydotool
 Section: utils
@@ -181,7 +184,10 @@ if [ "$1" = "configure" ]; then
         gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor \
             >/dev/null 2>&1 || true
     fi
-    echo "ClipV 安装完成。建议依次执行："
+    if [ -n "${2:-}" ]; then
+        echo "ClipV 已升级。请退出旧进程后重新启动（clipv stop；随后运行 clipv），无需重置设置或快捷键。"
+    fi
+    echo "ClipV 安装完成。可选操作："
     echo "  clipv doctor            # 环境与能力诊断"
     echo "  clipv autostart enable  # 登录自启动"
     echo "  clipv shortcut install  # 按需配置 Cinnamon / GNOME 的呼出快捷键"
@@ -221,6 +227,8 @@ echo "     入口 shebang: $(head -1 "$CHECK_DIR/usr/bin/clipv")"
 from pathlib import Path
 import sys
 import clipv, clipv.appearance, clipv.panel, clipv.clipboard, clipv.daemon, clipv.wlclip
+import clipv.settings_dialog, clipv.detail_dialog, clipv.backup, clipv.backup_dialog
+import nacl.bindings.crypto_secretstream, PIL.Image
 assert Path(clipv.__file__).resolve().parents[1] == Path(sys.argv[1]).resolve()
 assert clipv.__version__ == sys.argv[2], "打包版本与源码版本不一致"
 print("     解包路径、版本和应用模块导入 OK")

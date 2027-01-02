@@ -326,7 +326,8 @@ class IngestTest(unittest.TestCase):
 
     def test_oversize_text_truncated_before_ipc(self):
         with mock.patch.object(cli.Config, "load") as load:
-            load.return_value.get.return_value = 1
+            load.return_value.load_error = ""
+            load.return_value.get.side_effect = lambda key: 1 if key == "history.max_item_kb" else 0
             rc, calls, _ = self._run(raw=b"a" * (1024 * 1024), mime="text/plain")
         self.assertEqual(rc, 0)
         self.assertLessEqual(len(calls[0]["content"].encode()), 1024)

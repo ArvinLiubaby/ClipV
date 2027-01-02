@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "clipv"
-version = "2.4.0"
+version = "2.7.0"
 description = "Linux 剪贴板历史管理工具（类似 Windows Win+V，GTK3 原生）"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -19,9 +19,11 @@ classifiers = [
 ]
 # GTK3/PyGObject 作为系统包使用（Debian/Ubuntu 预装：python3-gi、
 # gir1.2-gtk-3.0、python3-gi-cairo），不声明为 pip 依赖，避免源码编译；
-# 仅 X11 热键/粘贴所需的 python-xlib 走 pip。
+# 另需 X11 桌面支持、加密备份与归档图片校验依赖。
 dependencies = [
     "python-xlib>=0.33; sys_platform == 'linux'",
+    "PyNaCl>=1.5",
+    "Pillow>=8.3",
 ]
 
 [project.scripts]

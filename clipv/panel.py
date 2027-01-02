@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import queue
-import re
+import sqlite3
 import threading
 import time
 from collections import OrderedDict
@@ -22,23 +22,27 @@ from .appearance import (apply_theme, brand, icon_button, palette_for, resolve_t
                          styled, symbol)
 from .images import load_pixbuf, png_size
 from .preview import ImagePreview, _hex_rgb, _rounded_rect
-from .store import Entry, PREVIEW_CHARS, Store, search_text
+from .store import Entry, PREVIEW_CHARS, Store
+from .content import LABELS, classify, matches, query_terms
+from .privacy import is_paused, pause_label
+from .panel_actions import PanelActions
 from .util import preview_line, relative_time
 
 log = logging.getLogger("clipv.panel")
-PANEL_WIDTH, PANEL_HEIGHT = 690, 780
-MARGIN, RADIUS = 14, 18
-ITEM_HEIGHT, GROUP_HEIGHT = 72, 30
+PANEL_WIDTH, PANEL_HEIGHT = 680, 760
+MARGIN, RADIUS = 12, 18
+ITEM_HEIGHT, GROUP_HEIGHT = 64, 30
 WINDOW_ROWS = 32
 THUMB_SIZE, THUMB_CACHE_LIMIT = 88, 32
 SEARCH_DEBOUNCE_MS = 90
 _FOCUS_LOSS_CHECK_MS = 120
 _FILTERS = (("all", "全部"), ("text", "文本"), ("link", "链接"),
-            ("image", "图片"), ("pinned", "已固定"))
+            ("image", "图片"), ("pinned", "已固定"), ("snippets", "片段"))
 _THEMES = {"auto": ("display-brightness", "跟随系统"),
            "dark": ("weather-clear-night", "深色"),
            "light": ("weather-clear", "浅色")}
-_LINK = re.compile(r"https?://[^\s/]\S*", re.IGNORECASE)
+_ICONS = {"sql": "utilities-terminal", "json": "text-x-script", "path": "folder",
+          "color": "applications-graphics", "link": "insert-link", "text": "text-x-generic"}
 
 try:
     import ctypes
@@ -55,7 +59,7 @@ def _is_wayland_backend() -> bool:
 def _category(entry: Entry) -> str:
     if entry.kind == "image":
         return "image"
-    return "link" if _LINK.fullmatch(entry.content.strip()) else "text"
+    return entry.category or classify(entry.content)
 
 
 def _matches(text: str, needle: str):
@@ -95,12 +99,30 @@ class RowData:
     query: Optional[str]
 
 
-class ClipvPanel(Gtk.Window):
+class ClipvPanel(PanelActions, Gtk.Window):
     """无边框面板。on_activate 接收完整条目和是否自动粘贴的意图。"""
 
     def __init__(self, store: Store, config: cfg_mod.Config, on_activate=None,
-                 on_settings=None):
+                 on_settings=None, on_pause=None):
         super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self._on_pause = on_pause
+        self._child = None
+        self._batch = False
+        self._marked = {}
+        self._undo = []
+        self._undo_timer = 0
+        self._days = 0
+        self._collapsed = config.get("ui.collapse_pinned")
+        self._dense = config.get("ui.density") == "compact"
+        self._narrow = False
+        self._search_serial = 0
+        self._search_busy = False
+        self._search_next = None
+        self._search_pending = False
+        self._search_intent = None
+        self._clear_revision = None
+        self._delete_down = False
+        self._preedit = False
         self.store, self.config = store, config
         self._on_activate, self._on_settings = on_activate, on_settings
         self._wayland = _is_wayland_backend()
@@ -145,6 +167,7 @@ class ClipvPanel(Gtk.Window):
         self.connect("draw", self._on_draw)
         self.connect("focus-out-event", self._on_focus_out)
         self.connect("key-press-event", self._on_key_press)
+        self.connect("key-release-event", self._on_key_release)
         self.connect("delete-event", self._on_delete_event)
         self.connect("destroy", self._dispose)
         self._build_ui()
@@ -155,24 +178,29 @@ class ClipvPanel(Gtk.Window):
 
     # ------------------------------------------------------------ 布局
     def _build_ui(self) -> None:
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        card.set_margin_top(MARGIN + 13)
-        card.set_margin_bottom(MARGIN + 11)
-        card.set_margin_start(MARGIN + 18)
-        card.set_margin_end(MARGIN + 18)
+        self.card = card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
+        card.set_margin_top(MARGIN + 11)
+        card.set_margin_bottom(MARGIN + 9)
+        card.set_margin_start(MARGIN + 16)
+        card.set_margin_end(MARGIN + 16)
         self.add(card)
-        header = Gtk.Box(spacing=8)
-        header.add(brand(36))
+        header = Gtk.Box(spacing=6)
+        header.add(brand(32))
         header.add(styled(Gtk.Label(label="ClipV"), "brand"))
         self.caption = styled(Gtk.Label(label="剪贴板历史"), "caption")
         header.add(self.caption)
         header.pack_end(icon_button("window-close", "关闭面板  Esc", self.hide_panel,
                                     "danger"), False, False, 0)
+        if self._on_settings:
+            header.pack_end(icon_button("preferences-system", "设置与数据管理  Ctrl+,", self._settings),
+                            False, False, 0)
         self.theme_button = icon_button("display-brightness", "切换主题", self._cycle_theme)
         header.pack_end(self.theme_button, False, False, 0)
-        if self._on_settings:
-            header.pack_end(icon_button("input-keyboard", "设置呼出快捷键", self._settings),
-                            False, False, 0)
+        self.pause_button = icon_button("media-playback-pause", "暂停记录", self._pause_menu, "pause")
+        if self._on_pause:
+            header.pack_end(self.pause_button, False, False, 0)
+        self.batch_button = icon_button("view-list", "批量选择  Ctrl+B", lambda *_: self._toggle_batch())
+        header.pack_end(self.batch_button, False, False, 0)
         card.pack_start(header, False, False, 0)
 
         self.search = styled(Gtk.SearchEntry(), "search")
@@ -184,8 +212,8 @@ class ClipvPanel(Gtk.Window):
         self.placeholder.set_margin_start(42)
         search_area.add_overlay(self.placeholder)
         search_area.set_overlay_pass_through(self.placeholder, True)
-        self.search.connect("preedit-changed", lambda entry, preedit:
-                            self.placeholder.set_visible(not preedit and not entry.get_text()))
+        self.search.connect("preedit-changed", self._on_preedit)
+        self.search.set_tooltip_text("多个词用空格分隔，如 app:firefox type:link 文档；F2 查看全文")
         self.search.get_accessible().set_name("搜索剪贴板历史")
         self._search_changed_handler = self.search.connect("changed", self._on_search_changed)
         self.search.connect("key-press-event", self._on_key_press)
@@ -269,16 +297,29 @@ class ClipvPanel(Gtk.Window):
             self._hints.append(item)
         self.hint_label = styled(Gtk.Label(xalign=0), "status")
         self.hint_label.set_ellipsize(Pango.EllipsizeMode.END)
-        self.footer_stack = Gtk.Stack()
+        self.footer_stack = Gtk.Stack(homogeneous=False)
         self.footer_stack.add_named(self.hint_box, "hint")
         self.footer_stack.add_named(self.hint_label, "toast")
+        self.footer_stack.add_named(self._build_batch_bar(), "batch")
+        confirm = Gtk.Box(spacing=4)
+        self.confirm_label = styled(Gtk.Label(xalign=0, wrap=True), "status")
+        self.confirm_label.get_style_context().add_class("cv-error")
+        self.confirm_label.set_max_width_chars(22)
+        confirm.pack_start(self.confirm_label, True, True, 0)
+        cancel = styled(Gtk.Button(label="取消"), "mini")
+        cancel.connect("clicked", lambda *_: self._disarm())
+        self.clear_button = styled(styled(Gtk.Button(label="确认清空"), "danger"), "mini")
+        self.clear_button.connect("clicked", lambda *_: self._request_clear("button"))
+        confirm.add(cancel)
+        confirm.add(self.clear_button)
+        self.footer_stack.add_named(confirm, "confirm")
         footer.pack_start(self.footer_stack, True, True, 0)
-        self.clear_button = icon_button("edit-clear-all", "清空全部非固定记录（需再次确认）",
-                                        lambda *_: self._request_clear("button"), "danger")
-        self.clear_button.set_always_show_image(True)
-        self.clear_button.set_label("清空")
-        styled(self.clear_button, "clear")
-        footer.pack_end(self.clear_button, False, False, 0)
+        self.footer_tools = Gtk.Box(spacing=4)
+        self.view_button = icon_button("view-fullscreen", "查看与编辑  F2", lambda *_: self._detail())
+        self.more_button = icon_button("view-more", "时间、片段、批量与清空", self._more_menu)
+        self.footer_tools.add(self.view_button)
+        self.footer_tools.add(self.more_button)
+        footer.pack_end(self.footer_tools, False, False, 0)
         return footer
 
     def _build_group_header(self):
@@ -291,7 +332,10 @@ class ClipvPanel(Gtk.Window):
         box.set_margin_start(10)
         box.set_margin_end(10)
         box.add(styled(symbol("starred", 13), "group-icon"))
-        box.add(styled(Gtk.Label(label="已固定"), "group"))
+        self.fold_button = styled(Gtk.Button(label="已固定"), "fold")
+        self.fold_button.set_can_focus(False)
+        self.fold_button.connect("clicked", self._toggle_fold)
+        box.add(self.fold_button)
         self._pinned_count = styled(Gtk.Label(), "section-count")
         box.add(self._pinned_count)
         line = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
@@ -321,6 +365,24 @@ class ClipvPanel(Gtk.Window):
         self.search.grab_focus()
 
     def refresh_theme(self):
+        dense = self.config.get("ui.density") == "compact"
+        ctx = self.get_style_context()
+        (ctx.add_class if dense else ctx.remove_class)("cv-dense")
+        self.card.set_spacing(6 if dense else 9)
+        self._row_height = 52 if dense else ITEM_HEIGHT
+        if self._dense != dense:
+            self._dense = dense
+            self._drop_rows()
+        paused = is_paused(self.config)
+        self.caption.set_text(pause_label(self.config) if paused else "剪贴板历史")
+        ctx = self.caption.get_style_context()
+        (ctx.add_class if paused else ctx.remove_class)("cv-paused")
+        if self._on_pause:
+            self.pause_button.set_image(symbol("media-playback-start" if paused else "media-playback-pause"))
+            self.pause_button.set_tooltip_text("恢复记录" if paused else "暂停记录…")
+            ctx = self.pause_button.get_style_context()
+            (ctx.add_class if paused else ctx.remove_class)("cv-paused")
+        self._collapsed = self.config.get("ui.collapse_pinned")
         mode = self.config.get("ui.theme")
         current = resolve_theme(mode)
         if current != getattr(self, "theme", None):
@@ -373,13 +435,37 @@ class ClipvPanel(Gtk.Window):
                 button.set_active(key == kind)
 
     def _on_filter(self, _button, key):
+        self._reset_batch()
         self._set_filter(key)
         self._cancel_search()
         self._disarm()
         self._rebuild_filtered()
         self.search.grab_focus()
 
+    def _toggle_fold(self, *_):
+        if self._filter != "all" or self._query:
+            self._on_filter(None, "pinned")
+            return
+        self._collapsed = not self._collapsed
+        try:
+            self.config.reload_if_changed()
+            self.config.set("ui.collapse_pinned", self._collapsed)
+        except (cfg_mod.ConfigError, OSError):
+            self._show_toast("折叠状态仅本次生效", error=True)
+        self._reset_batch()
+        self._cancel_search()
+        self._disarm()
+        self._rebuild_filtered()
+        self.search.grab_focus()
+
+    def _on_preedit(self, entry, preedit):
+        self._preedit = bool(preedit)
+        self.placeholder.set_visible(not preedit and not entry.get_text())
+
     def _reset_filters(self, *_args):
+        self._days = 0
+        self._update_placeholder()
+        self._reset_batch()
         self._cancel_search()
         with self.search.handler_block(self._search_changed_handler):
             self.search.set_text("")
@@ -390,7 +476,8 @@ class ClipvPanel(Gtk.Window):
         self.search.grab_focus()
 
     def _on_search_changed(self, _entry):
-        self.placeholder.set_visible(not self.search.get_text())
+        self.placeholder.set_visible(not self.search.get_text() and not self._preedit)
+        self._reset_batch()
         self._disarm()
         self._cancel_search()
         self._search_debounce = GLib.timeout_add(SEARCH_DEBOUNCE_MS, self._search_tick)
@@ -401,6 +488,14 @@ class ClipvPanel(Gtk.Window):
         return False
 
     def _cancel_search(self):
+        self._search_serial += 1
+        if self._search_pending:
+            self._rendered = None
+        self._search_pending = False
+        self._search_intent = None
+        self._search_next = None
+        if not self._destroyed:
+            self.listbox.set_sensitive(True)
         if self._search_debounce:
             GLib.source_remove(self._search_debounce)
             self._search_debounce = 0
@@ -414,7 +509,10 @@ class ClipvPanel(Gtk.Window):
         self._cancel_search()
         revision = self.store.revision()
         if revision != self._revision:
+            self._disarm()
             self._entries = self.store.list_previews()
+            if self._batch:
+                self._reset_batch()
             self._revision = revision
             self._rendered = None
             self._all_short = all(e.kind == "image" or len(e.content) < PREVIEW_CHARS
@@ -425,29 +523,104 @@ class ClipvPanel(Gtk.Window):
     def _rebuild_filtered(self, preserve_id: Optional[int] = None):
         self._preview.hide()
         self._query = self.search.get_text().strip().casefold()
-        signature = (self._revision, self._query, self._filter)
-        if signature != self._rendered:
+        signature = (self._revision, self._query, self._filter, self._days, self._collapsed)
+        if signature == self._rendered and not self._days:
+            self._place_selection(preserve_id)
+            return
+        since = time.time() - self._days * 86400 if self._days else 0
+        if self._query and (not self._all_short or len(self._entries) > 1500):
+            if self.store.path != ":memory:" and len(self._entries) >= 16:
+                self._search_pending = True
+                self.listbox.set_sensitive(False)
+                self.count_label.set_text("查找中…")
+                job = (self._search_serial, signature, since, preserve_id)
+                if self._search_busy:
+                    self._search_next = job
+                else:
+                    self._run_search(job)
+                return
+            items = self.store.search_previews(self._query, self._filter, since)
+        else:
             items = self._entries
             if self._query:
-                if self._all_short:
-                    items = [e for e in items if self._query in search_text(e)]
-                else:
-                    items = self.store.list_previews(self._query)
+                items = [e for e in items if matches(e, self._query)]
+            if since:
+                items = [e for e in items if e.captured_at >= since]
             if self._filter == "pinned":
                 items = [e for e in items if e.pinned]
+            elif self._filter == "snippets":
+                items = sorted((e for e in items if e.title),
+                               key=lambda e: (e.group_name, e.rank, -e.captured_at, -e.id))
+            elif self._filter == "text":
+                items = [e for e in items if _category(e) not in ("link", "image")]
             elif self._filter != "all":
                 items = [e for e in items if _category(e) == self._filter]
-            self._filtered = items
-            self._rendered = signature
-            pin_count = sum(e.pinned for e in items)
-            self._group_height = GROUP_HEIGHT if pin_count else 0
-            self._pinned_count.set_text(str(pin_count))
-            self.count_label.set_text(f"{len(items)} 条" if self._filter == "all" and not self._query
-                                      else f"{len(items)} / {len(self._entries)} 条")
-            self.clear_button.set_sensitive(self._has_unpinned)
-            self.stack.set_visible_child_name("list" if items else "empty")
-            if not items:
-                self._update_empty()
+        self._apply_results(items, signature, preserve_id)
+
+    def _run_search(self, job):
+        from .store import search_file
+        serial, signature, since, _ = job
+        self._search_busy = True
+        path = self.store.real_path
+
+        def worker():
+            def cancelled():
+                return self._destroyed or self._search_serial != serial
+            try:
+                result = search_file(path, signature[1], signature[2], since, cancelled)
+            except (sqlite3.Error, ValueError, OSError):
+                result = None
+            if not self._destroyed:
+                GLib.idle_add(self._finish_search, job, result)
+        threading.Thread(target=worker, name="clipv-search", daemon=True).start()
+
+    def _finish_search(self, job, result):
+        self._search_busy = False
+        if self._destroyed:
+            return False
+        serial, signature, _, preserve_id = job
+        if self._search_next:
+            nxt, self._search_next = self._search_next, None
+            self._run_search(nxt)
+        elif serial == self._search_serial and self.is_visible():
+            if self.store.revision() != self._revision:
+                self.reload(preserve_selection=False)
+                return False
+            self._search_pending = False
+            self.listbox.set_sensitive(True)
+            intent, self._search_intent = self._search_intent, None
+            if result is None:
+                self._apply_results([], signature, None)
+                self._rendered = None
+                self._show_toast("查询失败，请修改关键词后重试", error=True)
+            else:
+                self._apply_results(result, signature, preserve_id)
+                if intent is not None and self.is_active() and not self._child and not self._menu:
+                    self._activate_id(self._current_entry_id(), intent)
+        return False
+
+    def _apply_results(self, items, signature, preserve_id):
+        self._rendered = signature
+        pin_count = sum(e.pinned for e in items)
+        foldable = self._filter == "all" and not self._query and pin_count < len(items)
+        folded = foldable and self._collapsed
+        self._filtered = items[pin_count:] if folded else items
+        self._group_height = GROUP_HEIGHT if pin_count and self._filter not in ("snippets", "pinned") else 0
+        self.fold_button.set_label(("展开固定" if folded else "收起固定") if foldable else "已固定")
+        self.fold_button.set_tooltip_text("切换固定分组" if foldable else "查看固定记录")
+        self._pinned_count.set_text(str(pin_count))
+        summary = f"{len(items)} 条" if self._filter == "all" and not self._query and not self._days else f"{len(items)} / {len(self._entries)} 条"
+        self.count_label.set_text(summary)
+        self.more_button.set_image(symbol("view-filter" if self._days else "view-more"))
+        self.more_button.set_tooltip_text(f"近 {self._days} 天 · 单击调整" if self._days else "时间、片段、批量与清空")
+        self.view_button.set_sensitive(bool(items))
+        self.clear_button.set_sensitive(self._has_unpinned)
+        self.stack.set_visible_child_name("list" if items else "empty")
+        if not items:
+            self._update_empty()
+        self._place_selection(preserve_id)
+
+    def _place_selection(self, preserve_id):
         selected = next((i for i, e in enumerate(self._filtered) if e.id == preserve_id), 0) \
             if preserve_id is not None else 0
         self._selected = selected
@@ -467,6 +640,10 @@ class ClipvPanel(Gtk.Window):
             icon, title, detail = "edit-paste", "还没有历史记录", "复制文字或图片后，就能在这里找到。"
         elif self._query:
             icon, title, detail = "edit-find", "没有匹配的记录", "试试更短的关键词，或切换到全部记录。"
+        elif self._days:
+            icon, title, detail = "edit-find", "本时间段没有记录", "调整时间范围，或切换到全部记录。"
+        elif self._filter == "snippets":
+            icon, title, detail = "bookmark-new", "还没有常用片段", "选中记录，按 Ctrl+S 设置名称和分组。"
         elif self._filter == "pinned":
             icon, title, detail = "non-starred", "还没有固定记录", "选中一条记录，按 Ctrl+P 即可固定。"
         else:
@@ -477,6 +654,12 @@ class ClipvPanel(Gtk.Window):
         self.empty_label.set_text(title)
         self.empty_detail.set_text(detail)
         self.reset_button.set_visible(bool(self._entries))
+
+    def _drop_rows(self):
+        for row in self._rows.values():
+            row.destroy()
+        self._rows.clear()
+        self._rendered = None
 
     def _render(self, start: int):
         total = len(self._filtered)
@@ -514,6 +697,7 @@ class ClipvPanel(Gtk.Window):
                 if row.clipv_meta_label.get_text() != meta:
                     row.clipv_meta_label.set_text(meta)
                 row.clipv_index = start + offset
+                self._mark_row(entry.id, row)
                 first_recent = (not entry.pinned and row.clipv_index > 0
                                 and self._filtered[row.clipv_index - 1].pinned)
                 ctx = row.get_style_context()
@@ -533,25 +717,37 @@ class ClipvPanel(Gtk.Window):
         if entry.kind == "image":
             size = png_size(entry.content)
             return f"[图片]  {size[0]}×{size[1]}" if size else "[图片]  文件不可用"
-        text = entry.content
+        text = (entry.hit_text or entry.content).replace("\x00", "␀")
         line = preview_line(text)
-        if not self._query or self._query in line[:42].casefold():
+        terms = [q for field, q in query_terms(self._query) if not field]
+        if not terms:
+            return f"{entry.title[:100]}  ·  {line}" if entry.title else line
+        needle = self._query if self._query in text.casefold() else next(
+            (q for q in terms if q in text.casefold()), terms[0])
+        if entry.title and needle in entry.title.casefold():
+            return f"{entry.title}  ·  {line}"
+        if needle in line[:32].casefold():
             return line
-        # 全文命中在预览外，只回读视口内真正需要展示的记录。
-        if self._query not in text.casefold() and len(text) == PREVIEW_CHARS:
+        # 小库同步模式仅回读短预览未包含的匹配。大库由只读查询线程计算命中片段。
+        if (not entry.hit_text and needle not in text.casefold() and len(text) == PREVIEW_CHARS
+                and (len(self._entries) < 16 or self.store.path == ":memory:")):
             full = self.store.get(entry.id)
             if full is not None:
                 text = full.content
-        match = next(_matches(text, self._query), None)
+        match = next(_matches(text, needle), None)
         if match is None:
             return line
-        start = max(0, match[0] - 12)
+        start = max(0, match[0] - (5 if self._narrow else 12))
         return ("…" if start else "") + preview_line(text[start:start + 240])
 
     def _preview_markup(self, text: str, query: str) -> str:
         esc = GLib.markup_escape_text
         parts, cursor = [], 0
-        for start, end in _matches(text, query.strip().casefold()):
+        spans = {span for field, q in list(query_terms(query))[:16] if not field
+                 for span in _matches(text, q)}
+        for start, end in sorted(spans):
+            if start < cursor:
+                continue
             parts.append(esc(text[cursor:start]))
             parts.append(f'<span foreground="{self.palette_.accent}" weight="bold" '
                          f'underline="single">{esc(text[start:end])}</span>')
@@ -561,7 +757,11 @@ class ClipvPanel(Gtk.Window):
 
     @staticmethod
     def _meta_text(entry: Entry, category: str) -> str:
-        parts = [] if category == "image" else [dict(_FILTERS)[category]]
+        parts = [] if category == "image" else [LABELS.get(category, "文本")]
+        if entry.title:
+            parts.insert(0, entry.group_name or "常用片段")
+            if category == "image":
+                parts.insert(0, entry.title)
         if entry.source_app:
             parts.append(entry.source_app)
         parts.append(relative_time(entry.captured_at))
@@ -570,19 +770,21 @@ class ClipvPanel(Gtk.Window):
     def _build_row(self, entry):
         row = Gtk.ListBoxRow()
         row.set_can_focus(False)
-        row.set_size_request(-1, ITEM_HEIGHT)
+        row.set_size_request(-1, self._row_height)
         category = _category(entry)
         row.clipv_data = RowData(entry, "", category, None)
-        cell = styled(Gtk.Box(spacing=12), "cell")
+        cell = styled(Gtk.Box(spacing=8 if self._narrow else 11), "cell")
         row.add(cell)
+        side = 36 if self._dense or self._narrow else 44
         if category == "image":
             cell.add(self._thumbnail(row, entry.content))
         else:
-            icon = styled(symbol("insert-link" if category == "link" else "text-x-generic", 19), category)
-            icon.set_size_request(38, 38)
+            icon = styled(symbol(_ICONS.get(category, "text-x-generic"), 18),
+                          category if category in ("text", "link") else "code")
+            icon.set_size_request(side, side)
             icon.set_valign(Gtk.Align.CENTER)
             cell.add(icon)
-        info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1 if self._dense else 2)
         info.set_valign(Gtk.Align.CENTER)
         row.clipv_preview_label = styled(Gtk.Label(xalign=0), "preview")
         row.clipv_meta_label = styled(Gtk.Label(xalign=0), "meta")
@@ -590,10 +792,18 @@ class ClipvPanel(Gtk.Window):
             label.set_ellipsize(Pango.EllipsizeMode.END)
             label.set_single_line_mode(True)
             info.add(label)
+        if category in ("sql", "json", "path", "color"):
+            styled(row.clipv_preview_label, "code-label")
         if category != "image":
-            info.set_tooltip_text(entry.content)
+            tip = (entry.hit_text or entry.content).replace("\x00", "␀")
+            if len(entry.content) == PREVIEW_CHARS or len(tip) > 360:
+                tip = tip[:360] + "…\nF2 查看完整记录"
+            info.set_tooltip_text(tip)
         cell.pack_start(info, True, True, 0)
-        actions = Gtk.Box(spacing=2)
+        row.clipv_check = styled(Gtk.Label(), "count")
+        row.clipv_check.set_valign(Gtk.Align.CENTER)
+        cell.add(row.clipv_check)
+        actions = row.clipv_actions = Gtk.Box(spacing=1)
         actions.set_valign(Gtk.Align.CENTER)
         row.clipv_copy = icon_button("edit-copy", "仅复制  Ctrl+Enter",
                                      lambda *_: self._activate_id(entry.id, False))
@@ -602,7 +812,12 @@ class ClipvPanel(Gtk.Window):
                           lambda *_: self._toggle_pin(entry.id), "pinned" if entry.pinned else "pin")
         row.clipv_delete = icon_button("user-trash", "删除  Delete",
                                        lambda *_: self._delete_entry(entry.id), "danger")
-        for button in (row.clipv_copy, pin, row.clipv_delete):
+        if entry.title:
+            pin.set_tooltip_text("编辑常用片段  Ctrl+S")
+        row.clipv_view = icon_button("view-fullscreen", "查看或编辑副本  F2",
+                                     lambda *_: self._detail(entry.id))
+        for button in ((pin,) if self._narrow else
+                       (row.clipv_view, row.clipv_copy, pin, row.clipv_delete)):
             actions.add(button)
         cell.pack_end(actions, False, False, 0)
         row.connect("state-flags-changed", self._row_state)
@@ -614,7 +829,7 @@ class ClipvPanel(Gtk.Window):
     def _row_state(row, *_):
         # 信号参数是之前的状态；必须读取控件当前状态，否则会在鼠标移出时显示。
         active = bool(row.get_state_flags() & (Gtk.StateFlags.PRELIGHT | Gtk.StateFlags.SELECTED))
-        for button in (row.clipv_copy, row.clipv_delete):
+        for button in (row.clipv_copy, row.clipv_delete, row.clipv_view):
             button.set_opacity(1 if active else 0)
             button.set_sensitive(active)
 
@@ -622,7 +837,8 @@ class ClipvPanel(Gtk.Window):
     def _thumbnail(self, row, path):
         box = styled(Gtk.EventBox(), "photo")
         box.set_valign(Gtk.Align.CENTER)
-        box.set_size_request(82, 52)
+        side = 36 if self._dense or self._narrow else 44
+        box.set_size_request(side, side)
         image = row.clipv_thumb_image = symbol("image-x-generic", 20)
         box.add(image)
         if self._wayland:
@@ -644,7 +860,7 @@ class ClipvPanel(Gtk.Window):
         return box
 
     def _native_preview(self, _widget, _x, _y, _keyboard, tooltip, path):
-        pixbuf = self._preview.load_for_tooltip(path)
+        pixbuf = self._preview.get_tooltip_async(path, _widget)
         if pixbuf is None:
             return False
         tooltip.set_icon(pixbuf)
@@ -660,7 +876,7 @@ class ClipvPanel(Gtk.Window):
                 pixbuf = load_pixbuf(path, max_edge=THUMB_SIZE)
                 if pixbuf is not None:
                     w, h = pixbuf.get_width(), pixbuf.get_height()
-                    scale = min(1, 78 / w, 48 / h)
+                    scale = min(1, 36 / w, 36 / h)
                     if scale < 1:
                         from gi.repository import GdkPixbuf
                         pixbuf = pixbuf.scale_simple(max(1, round(w * scale)), max(1, round(h * scale)),
@@ -697,9 +913,18 @@ class ClipvPanel(Gtk.Window):
         except (ImportError, ValueError, TypeError):
             return None
 
+    def _update_placeholder(self):
+        time_scope = f"近 {self._days} 天  ·  " if self._days else ""
+        hint = "搜索历史…" if self._narrow else "搜索内容、来源或片段…"
+        self.placeholder.set_text(time_scope + hint)
+
     def show_at_cursor(self):
-        self._reset_filters()
+        self._delete_down = False
+        self._preedit = False
+        self.refresh_theme()
         self._position_at_cursor()
+        self._reset_filters()
+        self._update_placeholder()
         self._shown_at = time.monotonic()
         self.show()
         self.present()
@@ -719,15 +944,23 @@ class ClipvPanel(Gtk.Window):
         if not monitor:
             return
         geo = monitor.get_workarea()
-        width, height = min(PANEL_WIDTH, geo.width), min(PANEL_HEIGHT, geo.height)
-        self.caption.set_visible(width >= 410)
-        self.count_label.set_visible(width >= 464)
+        width = min(self.config.get("ui.width") or (580 if self._dense else PANEL_WIDTH), geo.width)
+        height = min(self.config.get("ui.height") or (650 if self._dense else PANEL_HEIGHT), geo.height)
+        if self._narrow != (width < 500):
+            self._narrow = width < 500
+            self._drop_rows()
+        self.card.set_margin_start(MARGIN + (10 if self._narrow else 16))
+        self.card.set_margin_end(MARGIN + (10 if self._narrow else 16))
+        self.caption.set_visible(width >= 448)
+        self.count_label.set_visible(width >= 510)
+        self.theme_button.set_visible(width >= 385)
+        self.batch_button.set_visible(width >= 410)
         for button in self._tabs.values():
             ctx = button.get_style_context()
-            (ctx.add_class if width < 464 else ctx.remove_class)("cv-compact")
+            (ctx.add_class if width < 525 else ctx.remove_class)("cv-compact")
         auto = self.config.get("paste.auto_paste")
-        for item, visible in zip(self._hints, (True, True, auto and width >= 605,
-                                                width >= 510, width >= 410)):
+        for item, visible in zip(self._hints, (True, True, auto and width >= 625,
+                                                width >= 520, width >= 415)):
             item.set_visible(visible)
         self.set_default_size(width, height)
         self.resize(width, height)
@@ -752,6 +985,7 @@ class ClipvPanel(Gtk.Window):
 
     def _dispose(self, *_args):
         self._destroyed = True
+        self.forget_undo()
         self._cancel_sources()
         self._preview.dispose()
         self._thumb_queue.put(None)
@@ -762,7 +996,12 @@ class ClipvPanel(Gtk.Window):
             settings.disconnect(handler)
 
     def hide_panel(self, *_args):
+        if self._child:
+            self._child.destroy()
+        if self._menu:
+            self._menu.popdown()
         self._cancel_sources()
+        self._reset_batch()
         self._reset_footer()
         self._preview.hide()
         self.hide()
@@ -770,7 +1009,9 @@ class ClipvPanel(Gtk.Window):
             _LIBC.malloc_trim(0)
 
     def _on_focus_out(self, *_args):
-        if not self.get_visible() or self._menu or self._focus_source or Gtk.grab_get_current():
+        self._disarm()
+        self._search_intent = None
+        if not self.get_visible() or self._menu or self._child or self._focus_source or Gtk.grab_get_current():
             return False
         # 短暂 grab 与窗口首次映射不算失焦，过宽限期后再核实。
         delay = max(_FOCUS_LOSS_CHECK_MS, int(300 - (time.monotonic() - self._shown_at) * 1000))
@@ -779,31 +1020,91 @@ class ClipvPanel(Gtk.Window):
 
     def _confirm_focus_loss(self):
         self._focus_source = 0
-        if self.get_visible() and not self.is_active() and not self._menu and not Gtk.grab_get_current():
+        if (self.get_visible() and not self.is_active() and not self._menu
+                and not self._child and not Gtk.grab_get_current()):
             self.hide_panel()
         return False
 
     # ------------------------------------------------------------ 键盘和滚动
+    def _on_key_release(self, _widget, event):
+        if event.keyval in (Gdk.KEY_Delete, Gdk.KEY_KP_Delete):
+            self._delete_down = False
+        return False
+
     def _on_key_press(self, _widget, event):
+        if self._preedit:
+            return False
+        if event.keyval in (Gdk.KEY_Delete, Gdk.KEY_KP_Delete):
+            # 只按一次清空热键永远不能直接清空。即使键盘模拟重复释放，也需单独确认。
+            mask = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK
+            if (event.state & mask) == mask:
+                if not self._clear_trigger:
+                    self._request_clear("button")
+                return True
+            if self._clear_trigger:
+                self._disarm()
+                return True
+            if self._delete_down:
+                return True
+            self._delete_down = True
+            if self.search.get_text() and not (event.state & mask):
+                if self.search.get_selection_bounds():
+                    self.search.delete_selection()
+                else:
+                    pos = self.search.get_position()
+                    self.search.delete_text(pos, pos + 1)
+                return True
         return self._handle_key(event.keyval, event.state)
 
     def _handle_key(self, keyval: int, state) -> bool:
         ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
         shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
         if keyval == Gdk.KEY_Escape:
-            self.hide_panel()
+            if self._clear_trigger:
+                self._disarm()
+            elif self._batch:
+                self._reset_batch()
+            else:
+                self.hide_panel()
+            return True
+        if self._clear_trigger and keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            if ctrl and shift:
+                self._request_clear("button")
+            else:
+                self._disarm()
+            return True
+        if keyval == Gdk.KEY_F2:
+            self._detail()
+            return True
+        if ctrl and keyval == Gdk.KEY_comma and self._on_settings:
+            self._settings()
+            return True
+        if ctrl and keyval in (Gdk.KEY_s, Gdk.KEY_S):
+            self._snippet()
+            return True
+        if ctrl and keyval in (Gdk.KEY_b, Gdk.KEY_B):
+            self._toggle_batch()
+            return True
+        if ctrl and keyval in (Gdk.KEY_z, Gdk.KEY_Z) and self.undo_pending:
+            self._undo_delete()
+            return True
+        if self._batch and keyval == Gdk.KEY_space:
+            self._toggle_mark(self._current_entry_id())
             return True
         if ctrl and keyval in (Gdk.KEY_f, Gdk.KEY_F):
             self.search.grab_focus()
             self.search.select_region(0, -1)
             return True
-        if state & Gdk.ModifierType.MOD1_MASK and Gdk.KEY_1 <= keyval <= Gdk.KEY_5:
+        if state & Gdk.ModifierType.MOD1_MASK and Gdk.KEY_1 <= keyval <= Gdk.KEY_6:
             self._on_filter(None, _FILTERS[keyval - Gdk.KEY_1][0])
             return True
         if ctrl and shift and keyval in (Gdk.KEY_Delete, Gdk.KEY_KP_Delete):
-            self._request_clear("key")
+            if not self._clear_trigger:
+                self._request_clear("button")
             return True
-        if keyval in (Gdk.KEY_Delete, Gdk.KEY_KP_Delete) and ctrl:
+        if keyval in (Gdk.KEY_Delete, Gdk.KEY_KP_Delete) and (ctrl or shift or self.search.get_text()):
+            return False
+        if self.search.get_text() and keyval in (Gdk.KEY_Home, Gdk.KEY_End):
             return False
         movement = {
             Gdk.KEY_Down: 1, Gdk.KEY_KP_Down: 1, Gdk.KEY_Up: -1, Gdk.KEY_KP_Up: -1,
@@ -816,16 +1117,27 @@ class ClipvPanel(Gtk.Window):
         if keyval in movement:
             self._flush_search()
             self._disarm()
+            self._search_intent = None
+            if self._search_pending:
+                return True
             if movement[keyval] is not None:
                 self._select(self._selected + movement[keyval])
             else:
                 self._select(0 if keyval in (Gdk.KEY_Home, Gdk.KEY_KP_Home) else len(self._filtered) - 1)
         elif keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_ISO_Enter):
             self._flush_search()
-            self._activate_id(self._current_entry_id(), not ctrl)
+            if self._search_pending:
+                self._search_intent = not ctrl
+            elif self._batch:
+                self._merge_marked()
+            else:
+                self._activate_id(self._current_entry_id(), not ctrl)
         elif keyval in (Gdk.KEY_Delete, Gdk.KEY_KP_Delete):
             self._flush_search()
-            self._delete_entry(self._current_entry_id())
+            if self._batch:
+                self._delete_marked()
+            else:
+                self._delete_entry(self._current_entry_id())
         elif ctrl and keyval in (Gdk.KEY_p, Gdk.KEY_P):
             self._flush_search()
             self._toggle_pin(self._current_entry_id())
@@ -862,34 +1174,46 @@ class ClipvPanel(Gtk.Window):
 
     def _on_list_scroll(self, adj):
         self._preview.hide()
-        if self._destroyed or self._rendering or len(self._filtered) <= WINDOW_ROWS:
+        if self._destroyed or self._rendering or not self._filtered or not adj.get_page_size():
             return
-        first = min(len(self._filtered) - 1,
-                    max(0, int((adj.get_value() - self._group_height) // self._row_height)))
-        last = min(len(self._filtered) - 1, first + int(adj.get_page_size() // self._row_height))
+        offset = adj.get_value() - self._group_height
+        first = min(len(self._filtered) - 1, max(0, int(-(-offset // self._row_height))))
+        last = min(len(self._filtered) - 1,
+                   max(first, int((offset + adj.get_page_size()) // self._row_height) - 1))
+        # 即使尚未换出 32 行缓冲区，也不能将屏外记录作为键盘操作目标。
+        self._selected = min(max(first, self._selected), last)
         start = self._window_start
         if (start and first < start + 3) or (start + WINDOW_ROWS < len(self._filtered)
                                               and last >= start + WINDOW_ROWS - 3):
-            start = max(0, min(first - 8, len(self._filtered) - WINDOW_ROWS))
-            if not start <= self._selected < start + WINDOW_ROWS:
-                self._selected = min(first + 1, last)
+            start = max(0, min(first - 3, len(self._filtered) - WINDOW_ROWS))
             self._render(start)
+        else:
+            row = self._rows.get(self._current_entry_id())
+            if row and row != self.listbox.get_selected_row():
+                self.listbox.select_row(row)
 
     # ------------------------------------------------------------ 操作
     def _on_row_activated(self, _listbox, row):
         if row.get_selectable():
-            self._activate_id(row.clipv_data.entry.id, True)
+            if self._batch:
+                self._toggle_mark(row.clipv_data.entry.id)
+            else:
+                self._activate_id(row.clipv_data.entry.id, True)
 
     def _activate_id(self, entry_id, want_paste):
         if entry_id is None or not self.is_visible():
             return
         self._flush_search()
-        if entry_id not in self._rows:
+        if self._search_pending or entry_id not in self._rows:
             return
         entry = self.store.get(entry_id)
         if entry is None:
             self.reload()
             self._show_toast("记录已不存在", error=True)
+            return
+        if entry.kind == "text" and "\x00" in entry.content:
+            # GTK 的 set_text(..., -1) 会在首个 NUL 截断；由详情明确确认可见副本。
+            self._show_toast("含空字符，请按 F2 查看并复制可见文本", error=True)
             return
         self.hide_panel()
         if self._on_activate:
@@ -904,9 +1228,13 @@ class ClipvPanel(Gtk.Window):
         self.listbox.select_row(row)
         entry = row.clipv_data.entry
         self._menu = Gtk.Menu()
-        for title, handler in (("取消固定" if entry.pinned else "固定", self._toggle_pin),
-                               ("仅复制到剪贴板", lambda eid: self._activate_id(eid, False)),
-                               ("删除", self._delete_entry)):
+        items = [("查看与编辑    F2", self._detail),
+                 ("仅复制到剪贴板    Ctrl+Enter", lambda eid: self._activate_id(eid, False)),
+                 ("编辑片段" if entry.title else "存为片段    Ctrl+S", self._snippet)]
+        if not entry.title:
+            items.append(("取消固定" if entry.pinned else "固定", self._toggle_pin))
+        items.append(("删除", self._delete_entry))
+        for title, handler in items:
             item = Gtk.MenuItem(label=title)
             item.connect("activate", lambda _item, fn: fn(entry.id), handler)
             self._menu.append(item)
@@ -916,40 +1244,60 @@ class ClipvPanel(Gtk.Window):
         return True
 
     def _toggle_pin(self, entry_id):
-        if entry_id is None:
-            return
-        entry = self.store.get(entry_id)
+        entry = self._selected_full(entry_id)
         if entry is None:
-            self.reload()
             return
-        self.store.set_pinned(entry_id, not entry.pinned)
+        if entry.title:
+            self._snippet(entry.id)
+            return
+        before = len(self._entries)
+        self.store.set_pinned(entry.id, not entry.pinned)
         self.reload()
-        self._show_toast("已取消固定" if entry.pinned else "已固定")
+        toast = "已取消固定，移至最近" if entry.pinned else "已固定"
+        if len(self._entries) < before:
+            toast += f" · 超出容量已淘汰 {before - len(self._entries)} 条"
+        self._show_toast(toast)
         self.search.grab_focus()
 
     def _delete_entry(self, entry_id):
-        index = self._selected
-        if entry_id is not None and self.store.delete(entry_id):
-            self.reload()
-            if self._filtered:
-                self._select(index)
-            self._show_toast("已删除")
+        self._flush_search()
+        if entry_id is not None and entry_id in self._rows and not self._search_pending:
+            self._delete_ids([entry_id])
         self.search.grab_focus()
 
     def _request_clear(self, trigger="key"):
+        if self._batch or self._search_pending:
+            return
+        if self.config.load_error:
+            self._show_toast("请先修复配置再清空", error=True)
+            return
+        if self._filter != "all" or self.search.get_text().strip() or self._days:
+            self._show_toast("请先切到全部并清除筛选", error=True)
+            return
         if not self._has_unpinned:
             self._show_toast("没有可清空的非固定记录")
             return
         now = time.monotonic()
         if now < self._clear_confirm_until and self._clear_trigger == trigger:
-            removed = self.store.clear_unpinned()
+            removed = self.store.clear_unpinned(expected_revision=self._clear_revision)
+            if removed < 0:
+                self.reload()
+                self._show_toast("记录已更新，请重新确认", error=True)
+                return
+            self.forget_undo()
             self.reload(preserve_selection=False)
             self._show_toast(f"已清空 {removed} 条非固定记录")
             return
-        instruction = "再点一次清空按钮" if trigger == "button" else "再次按 Ctrl+Shift+Delete"
-        self._show_toast(f"{instruction}，清空全部非固定记录", error=True, duration=2500)
+        self._reset_footer()
+        self._clear_revision = self.store.revision()
+        total, pinned = self.store.stats()
+        self.confirm_label.set_text(f"清空全部 {total - pinned} 条非固定记录？保留 {pinned} 条固定。")
+        self.confirm_label.set_tooltip_text("Ctrl+Shift+Enter 确认，Esc 取消。此操作不能撤销。")
         self._clear_trigger = trigger
-        self._clear_confirm_until = now + 2.5
+        self._clear_confirm_until = now + 6
+        self.footer_tools.hide()
+        self.footer_stack.set_visible_child_name("confirm")
+        self._footer_source = GLib.timeout_add(6000, self._toast_expired)
         self.clear_button.get_style_context().add_class("cv-armed")
 
     def _disarm(self):
@@ -978,4 +1326,5 @@ class ClipvPanel(Gtk.Window):
         self.clear_button.get_style_context().remove_class("cv-armed")
         self.hint_label.get_style_context().remove_class("cv-error")
         self.hint_label.set_text("")
-        self.footer_stack.set_visible_child_name("hint")
+        self.footer_tools.set_visible(not self._batch)
+        self.footer_stack.set_visible_child_name("batch" if self._batch else "hint")

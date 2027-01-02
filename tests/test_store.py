@@ -1,9 +1,12 @@
 """存储层单元测试（纯 stdlib，不依赖 GUI/显示环境）。"""
 import os
+import sqlite3
 import tempfile
 import unittest
+from dataclasses import replace
+from unittest.mock import patch
 
-from clipv.store import Store, content_hash
+from clipv.store import Store, content_hash, search_file
 
 
 class StoreTest(unittest.TestCase):
@@ -108,6 +111,12 @@ class StoreTest(unittest.TestCase):
             prev = [e.id for e in self.store.list_previews(q)]
             self.assertEqual(full, prev, f"query={q!r}")
 
+    def test_preview_preserves_nul_and_unicode_boundary(self):
+        for text in ("𠮷" * 900, "a" + "𠮷" * 900, "汉字" * 900, "前\x00后"):
+            self.store.add(text)
+            self.assertEqual(self.store.list_previews()[0].content, text[:800])
+        self.assertEqual(self.store.search_previews("后")[0].content, "前\x00后")
+
     def test_list_previews_truncates_but_matches_full(self):
         text = "a" * 1500 + "needle" + "b" * 500
         entry, _ = self.store.add(text)
@@ -167,6 +176,175 @@ class StoreTest(unittest.TestCase):
         self.assertLessEqual(len(text.encode()), 1024)
         self.assertTrue(text.endswith("[内容过长已截断]"))
         self.assertEqual(truncate_text(text, 1024), text)
+
+    def test_migrate_legacy_data_and_reopen_without_reclassifying(self):
+        path = os.path.join(self.tmp.name, "old.db")
+        db = sqlite3.connect(path)
+        db.execute("CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                   "kind TEXT NOT NULL DEFAULT 'text', content TEXT NOT NULL, hash TEXT NOT NULL, "
+                   "pinned INTEGER NOT NULL DEFAULT 0, captured_at REAL NOT NULL, "
+                   "source_app TEXT, source_class TEXT)")
+        text = '{"key":"' + 'a' * 3000 + '"}'
+        image = os.path.join(self.tmp.name, "legacy.png")
+        db.executemany("INSERT INTO entries VALUES(?,?,?,?,?,?,?,?)", [
+            (20, "text", text, content_hash(text), 1, 12.5, "App", "Window"),
+            (21, "image", image, content_hash(image), 0, 13, None, None)])
+        db.commit()
+        db.close()
+        old = Store(path)
+        self.addCleanup(old.close)
+        item, picture = old.list_previews()
+        self.assertEqual((item.id, item.pinned, item.captured_at, item.category),
+                         (20, True, 12.5, "json"))
+        self.assertEqual((item.source_app, item.source_class, len(item.content)), ("App", "Window", 800))
+        self.assertEqual((picture.category, picture.content), ("image", image))
+        self.assertEqual(old.get(20).content, text)
+        old.set_snippet(20, "保留")
+        with patch("clipv.store.classify", side_effect=AssertionError):
+            reopened = Store(path)
+            self.addCleanup(reopened.close)
+            self.assertEqual(reopened.list(), old.list())
+            self.assertEqual(reopened.get(20).title, "保留")
+
+    @patch("clipv.store.time.time", return_value=100)
+    def test_unpin_at_capacity_promotes_even_on_tied_clock(self, _time):
+        first, _ = self.store.add("固定")
+        self.store.set_pinned(first.id, True)
+        for text in ("a", "b", "c"):
+            self.store.add(text)
+        self.assertTrue(self.store.set_pinned(first.id, False))
+        self.assertEqual([e.content for e in self.store.list()], ["固定", "c", "b"])
+        self.assertGreater(self.store.get(first.id).captured_at, 100)
+
+    def test_snippet_promotion_protection_order_and_release(self):
+        for text, group, rank in [("A", "B", 1), ("B", "A", 5), ("C", "A", 0)]:
+            e, _ = self.store.add(text)
+            self.assertTrue(self.store.set_snippet(e.id, text, "备注", group, rank))
+        promoted, action = self.store.add("B", "App")
+        self.assertEqual(action, "promoted")
+        self.assertEqual((promoted.title, promoted.note, promoted.group_name, promoted.rank),
+                         ("B", "备注", "A", 5))
+        self.assertEqual(promoted, self.store.get(promoted.id))
+        self.assertFalse(self.store.set_pinned(promoted.id, False))
+        self.assertEqual(self.store.clear_unpinned(), 0)
+        for i in range(5):
+            self.store.add(str(i))
+        self.assertEqual([e.content for e in self.store.search_previews("", "snippets")],
+                         ["C", "B", "A"])
+        self.assertEqual(len(self.store.search_previews("", "pinned")), 3)
+        self.assertTrue(self.store.set_snippet(promoted.id, ""))
+        self.assertTrue(self.store.get(promoted.id).pinned)
+        self.assertTrue(self.store.set_pinned(promoted.id, False))
+        self.assertFalse(self.store.get(promoted.id).pinned)
+
+    def test_match_full_text_source_metadata_and_category(self):
+        self.store.max_items = 10
+        e, _ = self.store.add("a" * 2000 + "STRASSE", "Editor", "Qt")
+        self.store.set_snippet(e.id, "模板", "备注", "常用")
+        for text in ("#abc", "select 1", "[]", "/tmp/file", "https://example.com"):
+            self.store.add(text)
+        self.store.add("/tmp/file.png", kind="image")
+        result = self.store.search_previews("模板 常用 备注 app:qt straße type:text", "text", e.captured_at)
+        self.assertEqual([r.id for r in result], [e.id])
+        self.assertEqual(len(result[0].content), 800)
+        self.assertEqual(self.store.search_previews("模板", since=e.captured_at + 1), [])
+        self.assertEqual({r.category for r in self.store.search_previews("", "text")},
+                         {"text", "json", "color", "path", "sql"})
+        self.assertEqual(len(self.store.search_previews("", "link")), 1)
+        self.assertEqual(len(self.store.search_previews("图片", "image")), 1)
+        self.assertEqual(self.store.search_previews(".png"), [])
+        with patch("clipv.store.matches", side_effect=AssertionError):
+            self.assertEqual(self.store.search_previews(""), self.store.list_previews())
+
+    def test_search_file_read_only_exact_uri_and_hit_excerpt(self):
+        path = os.path.join(self.tmp.name, "查询?#.db")
+        store = Store(path)
+        self.addCleanup(store.close)
+        e, _ = store.add("ß" * 1700 + "命中 Straße" + "a" * 500, "测试")
+        os.chmod(path, 0o640)
+        before = store.revision()
+        hits = search_file(path, "app:测试 strasse", "text", e.captured_at)
+        self.assertEqual(hits, store.search_previews("app:测试 strasse", "text", e.captured_at))
+        self.assertEqual(len(hits[0].content), 800)
+        self.assertIn("命中 Straße", hits[0].hit_text)
+        self.assertLessEqual(len(hits[0].hit_text), 160)
+        self.assertEqual(search_file(path, "ß")[0].hit_text, "")
+        self.assertEqual(search_file(path, "app:测试")[0].hit_text, "")
+        self.assertEqual(store.get(e.id).hit_text, "")
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o640)
+        self.assertEqual(store.revision(), before)
+        with self.assertRaises(sqlite3.OperationalError):
+            search_file(path + "-missing", "")
+        self.assertFalse(os.path.exists(path + "-missing"))
+
+    def test_search_file_supports_progress_cancellation(self):
+        self.store.max_items = 100
+        for i in range(100):
+            self.store.add(f"记录 {i}")
+        calls = []
+
+        def cancel():
+            calls.append(1)
+            return len(calls) > 1
+
+        with self.assertRaisesRegex(sqlite3.OperationalError, "interrupted"):
+            search_file(self.path, "记录", cancelled=cancel)
+        self.assertGreater(len(calls), 1)
+        self.assertEqual(len(search_file(self.path, "记录")), 100)
+
+    def test_delete_many_restores_originals_and_skips_collisions(self):
+        a, _ = self.store.add("x" * 3000, "App", "Win")
+        self.store.set_snippet(a.id, "标题", "备注", "组", -1)
+        b, _ = self.store.add("b")
+        c, _ = self.store.add("c")
+        before = self.store.list()
+        deleted = self.store.delete_many([a.id, b.id, b.id, c.id, 123456])
+        self.assertEqual(len(deleted), 3)
+        self.assertEqual(self.store.list(), [])
+        self.assertEqual(self.store.restore_entries(deleted), 3)
+        self.assertEqual(self.store.list(), before)
+        self.assertEqual(self.store.restore_entries(deleted), 0)
+        self.store.delete_many([a.id, b.id, c.id])
+        newer, _ = self.store.add("b")
+        occupied = replace(c, content="新内容")
+        self.assertEqual(self.store.restore_entries([occupied]), 1)
+        self.assertEqual(self.store.restore_entries(deleted), 1)
+        self.assertEqual(self.store.get(a.id), before[0])
+        self.assertEqual(self.store.get(newer.id), newer)
+        self.assertEqual(self.store.get(c.id), occupied)
+
+    def test_delete_many_rolls_back_on_failure(self):
+        a, _ = self.store.add("a")
+        b, _ = self.store.add("b")
+        self.store.conn.execute("CREATE TRIGGER blocked BEFORE DELETE ON entries "
+                                "WHEN old.content='b' BEGIN SELECT RAISE(ABORT,'blocked'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.delete_many([a.id, b.id])
+        self.assertEqual(self.store.list(), [b, a])
+
+    def test_age_and_image_quota_prune_oldest_unprotected_only(self):
+        self.store.max_items = 20
+        with patch("clipv.store.time.time", return_value=1):
+            self.store.add("过期")
+            pinned, _ = self.store.add("保留")
+            self.store.set_pinned(pinned.id, True)
+        for number, size in enumerate((256, 512, 512)):
+            path = os.path.join(self.tmp.name, f"{number}.png")
+            with open(path, "wb") as file:
+                file.truncate(size * 1024)
+            item, _ = self.store.add(path, kind="image")
+            if number == 0:
+                self.store.set_snippet(item.id, "保留图片")
+        self.store.add(os.path.join(self.tmp.name, "missing.png"), kind="image")
+        self.assertEqual(self.store.maintain(), 0)
+        usage = self.store.usage()
+        self.assertGreater(usage.pop("db_bytes"), 0)
+        self.assertEqual(usage, dict(total=6, pinned=2, snippets=1, images=4, image_bytes=1280 * 1024))
+        self.assertEqual(self.store.maintain(retention_days=1, image_quota_mb=1), 2)
+        self.assertEqual(self.store.usage()["image_bytes"], 768 * 1024)
+        self.assertIn(item.content, self.store.image_paths())
+        self.assertEqual(self.store.get(pinned.id).content, "保留")
+        self.assertEqual(self.store.maintain(1, 1), 0)
 
     def test_file_permissions(self):
         mode = os.stat(self.path).st_mode & 0o777

@@ -45,7 +45,7 @@ _LIGHT = Palette(
     card_top="#f1fbf7", card_bg="#fdfefe", border="#ccdcd7", divider="#e2eae8",
     text="#172d33", muted="#536973", input_bg="#ffffff", hover="#edf4f5",
     selected_bg="#e0f6ec", accent="#087950", accent_soft="#d8f3e6",
-    accent_line="#5ebc97", danger="#bc3832", danger_soft="#fce5e3",
+    accent_line="#23825e", danger="#ad3732", danger_soft="#fce5e3",
     blue="#336daa", blue_soft="#e6f0fd", violet="#6952a9", violet_soft="#eeeafd",
     on_accent="#ffffff")
 
@@ -150,8 +150,8 @@ def apply_theme(window, theme: str) -> None:
     .ROOT entry.cv-search selection, .ROOT label selection {{ background: {p.accent}; color: {p.on_accent}; }}
     .ROOT entry.cv-search image {{ color: {p.muted}; }}
     .ROOT entry.cv-search:focus image.left {{ color: {p.accent}; }}
-    .ROOT button.cv-filter {{ font-size: 13px; padding: 0 11px; font-weight: 500; }}
-    .ROOT button.cv-filter.cv-compact {{ min-width: 24px; padding: 0 5px; font-size: 12px; }}
+    .ROOT button.cv-filter {{ font-size: 13px; padding: 0 9px; font-weight: 500; }}
+    .ROOT button.cv-filter.cv-compact {{ min-width: 18px; padding: 0 4px; font-size: 12px; }}
     .ROOT button.cv-filter:checked {{ background: {p.accent_soft}; color: {p.accent}; font-weight: 700; }}
     .ROOT label.cv-count {{ color: {p.accent}; font-size: 12px; font-weight: 600;
         background: {p.accent_soft}; border-radius: 12px; padding: 2px 10px; }}
@@ -160,7 +160,21 @@ def apply_theme(window, theme: str) -> None:
     }}
     .ROOT row .cv-cell {{ padding: 0 11px; margin: 2px 0; border: 1px solid transparent; border-radius: 12px; }}
     .ROOT row:hover .cv-cell {{ background: {p.hover}; }}
-    .ROOT row:selected .cv-cell {{ background: {p.selected_bg}; border-color: {p.accent_line}; }}
+    .ROOT row:selected .cv-cell {{ background: {p.selected_bg}; border-color: {p.accent_line}; box-shadow: inset 3px 0 {p.accent_line}; }}
+    .ROOT row.cv-marked .cv-cell {{ background: {p.accent_soft}; border-color: {p.accent_line}; }}
+    .ROOT .cv-code {{ color: {p.accent}; background: {p.accent_soft}; border-radius: 9px; }}
+    .ROOT .cv-code-label {{ font-family: monospace; font-size: 14px; }}
+    .ROOT button.cv-pause.cv-paused, .ROOT button.cv-batch-active {{ color: {p.accent}; background: {p.accent_soft}; }}
+    .ROOT button.cv-fold {{ color: {p.muted}; padding: 0 5px; min-height: 23px; font-size: 12px; }}
+    .ROOT button.cv-fold:hover {{ color: {p.accent}; }}
+    .ROOT button.cv-mini {{ font-size: 12px; min-width: 20px; min-height: 25px; padding: 0 5px; }}
+    .ROOT button.cv-choice {{ background: {p.accent_soft}; color: {p.accent}; }}
+    .ROOT.cv-dense .cv-cell {{ margin: 1px 0; padding: 0 8px; }}
+    .ROOT.cv-dense label.cv-preview {{ font-size: 14px; }}
+    .ROOT.cv-dense label.cv-meta {{ font-size: 11px; }}
+    .ROOT.cv-dense entry.cv-search {{ min-height: 36px; }}
+    .ROOT label.cv-paused {{ color: {p.accent}; font-size: 12px; }}
+    .ROOT label.cv-batch {{ color: {p.muted}; font-size: 12px; }}
     .ROOT .cv-text, .ROOT .cv-link, .ROOT .cv-photo {{ border-radius: 10px; }}
     .ROOT .cv-text {{ background: {p.blue_soft}; color: {p.blue}; }}
     .ROOT .cv-link {{ background: {p.violet_soft}; color: {p.violet}; }}
@@ -191,6 +205,10 @@ def apply_theme(window, theme: str) -> None:
     .ROOT label.cv-section-count {{ color: {p.muted}; font-size: 11px; }}
     .ROOT.cv-dialog button {{ font-size: 13px; min-height: 34px; padding: 0 13px; background: {p.input_bg}; border-color: {p.border}; color: {p.text}; }}
     .ROOT.cv-dialog button:hover {{ background: {p.hover}; border-color: {p.accent_line}; }}
+    .ROOT.cv-dialog button:disabled {{ opacity: .52; }}
+    .ROOT.cv-dialog entry {{ color: {p.text}; background: {p.input_bg}; border-color: {p.border}; caret-color: {p.accent}; }}
+    .ROOT.cv-dialog entry:focus {{ border-color: {p.accent_line}; box-shadow: none; }}
+    .ROOT.cv-dialog textview {{ border: 1px solid {p.border}; padding: 4px; border-radius: 7px; }}
     .ROOT.cv-dialog button.cv-primary {{ background: {p.accent}; border-color: {p.accent}; color: {p.on_accent}; font-weight: 700; }}
     .ROOT.cv-dialog button.cv-primary:hover {{ opacity: 0.88; }}
     .ROOT.cv-dialog button.link {{ background: transparent; border-color: transparent; padding: 0; color: {p.accent}; }}

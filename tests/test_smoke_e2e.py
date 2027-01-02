@@ -136,7 +136,9 @@ class PanelSmokeTest(unittest.TestCase):
         mods = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK
         self._press(Gdk.KEY_Delete, mods)      # 第一次：进入确认态
         self.assertEqual(self._row_count(), 2)
-        self._press(Gdk.KEY_Delete, mods)      # 第二次：执行清空（F-16）
+        self._press(Gdk.KEY_Delete, mods)      # 自动重复不可直接清空
+        self.assertEqual(self._row_count(), 2)
+        self._press(Gdk.KEY_Return, mods)
         self.assertEqual(self._row_count(), 0)
 
     def test_escape_closes(self):
@@ -294,9 +296,12 @@ class PanelSmokeTest(unittest.TestCase):
         self.assertEqual(self.store.stats()[0], 1)
         self.panel._tabs["text"].clicked()
         self.panel.clear_button.clicked()
-        self.panel._request_clear("key")
+        self.panel._request_clear("button")
         self.assertEqual(self.store.stats()[0], 1)
-        self.panel._request_clear("key")
+        self.panel._tabs["all"].clicked()
+        self.panel._open_clear()
+        self.assertEqual(self.store.stats()[0], 1)
+        self.panel.clear_button.clicked()
         self.assertEqual(self.store.stats()[0], 0)
 
     def test_windowed_list_navigation_pinning_and_external_writes(self):
@@ -314,7 +319,7 @@ class PanelSmokeTest(unittest.TestCase):
         self.panel._handle_key(Gdk.KEY_p, Gdk.ModifierType.CONTROL_MASK)
         self.assertEqual(self.panel._selected, 0)
         self.assertEqual(self.panel.listbox.get_selected_row().clipv_data.entry.content, "entry 0")
-        self.panel._adjustment.set_value(72 * 500)
+        self.panel._adjustment.set_value(self.panel._row_height * 500)
         _pump(0.06)
         self.assertTrue(470 < self.panel._window_start <= 500)
         self.assertLessEqual(self._row_count(), WINDOW_ROWS + 1)
@@ -403,7 +408,9 @@ class PasteTargetTest(unittest.TestCase):
         self.d.panel.is_visible.return_value = False
         self.d.session = Mock(is_x11=True)
         self.d._target_wid = 7
+        self.d._clipboard_owner = 12
         self.d.x11 = Mock()
+        self.d.x11.clipboard_owner.return_value = 12
         self.d._inject_ctrl_v = Mock()
         self.d._paste_cancelled = Mock()
 

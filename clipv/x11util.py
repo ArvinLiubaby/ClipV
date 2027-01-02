@@ -172,6 +172,14 @@ class X11:
             pass
         return None
 
+    def clipboard_owner(self) -> Optional[int]:
+        """只查选区所有者，不索取第三方内容。连接失败时禁止模拟粘贴。"""
+        try:
+            owner = self.display.get_selection_owner(self.display.intern_atom("CLIPBOARD"))
+            return getattr(owner, "id", None) or None
+        except (xerror.XError, xerror.ConnectionClosedError, OSError):
+            return None
+
     def window_info(self, wid: Optional[int]) -> Tuple[Optional[str], Optional[str]]:
         """返回窗口的 (显示名, 归一化类名)，如 ('code', 'code.code')。"""
         if not wid:

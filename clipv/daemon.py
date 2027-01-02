@@ -21,6 +21,7 @@ from .config import Config
 from .images import IMAGE_KIND, gc_orphan_images
 from .panel import ClipvPanel
 from .paste import paste_ctrl_v
+from .privacy import is_paused, pause_label, pause_until
 from .store import Store, open_store
 from .util import send_notification, setup_logging
 
@@ -59,10 +60,15 @@ class Daemon:
             on_captured=self._on_captured, on_degraded=self._on_degraded)
         self.panel = ClipvPanel(self.store, self.config,
                                 on_activate=self._on_activated,
-                                on_settings=self.show_hotkey_dialog)
+                                on_settings=self.show_settings_dialog,
+                                on_pause=self.set_pause)
         self.ipc_server = ipc.IpcServer(cfg_mod.socket_path(),
                                         self._ipc_handler_thread)
         self.tray: Optional[tray_mod.TrayIcon] = None
+        self._settings_dialog = None
+        self._clipboard_owner = None
+        self._write_serial = 0
+        self._paused = is_paused(self.config)
         self._hotkey_dialog: Optional[Gtk.Dialog] = None
         self._about_dialog: Optional[Gtk.Dialog] = None
 
@@ -100,7 +106,10 @@ class Daemon:
         self.tray = tray_mod.create_tray(
             on_show=self.show_panel, on_quit=self._schedule_quit,
             on_settings=self.show_hotkey_dialog,
-            on_about=self.show_about_dialog)
+            on_about=self.show_about_dialog, on_pause=self.set_pause,
+            on_preferences=self.show_settings_dialog)
+        if self.tray:
+            self.tray.set_paused(self._paused)
         self._config_source = GLib.timeout_add_seconds(2, self._on_config_tick)
         self._gc_images_tick()  # 启动时立即清理孤儿图片
         self._gc_source = GLib.timeout_add_seconds(
@@ -175,6 +184,41 @@ class Daemon:
             self._hotkey_owner = None
             log.warning("注册全局快捷键失败：%s", exc)
 
+    def set_pause(self, minutes):
+        try:
+            self.config.reload_if_changed()
+            self.config.set("privacy.pause_until", pause_until(minutes))
+        except (OSError, ValueError, cfg_mod.ConfigError) as exc:
+            send_notification("ClipV", f"记录策略未保存：{exc}")
+            return False
+        self._sync_pause()
+        return True
+
+    def _sync_pause(self):
+        paused = is_paused(self.config)
+        if self._paused != paused:
+            self.monitor.invalidate()
+        self._paused = paused
+        if self.tray:
+            self.tray.set_paused(paused)
+        self.panel.refresh_theme()
+
+    def show_settings_dialog(self):
+        from .settings_dialog import SettingsDialog
+        from .backup_dialog import show_backup
+        if self._settings_dialog is None:
+            def saved():
+                self._apply_config(force=True)
+                self._gc_images_tick()
+            dialog = SettingsDialog(self.config, self.store, saved, self.show_hotkey_dialog,
+                                    lambda: show_backup(dialog, self.store),
+                                    lambda: show_backup(dialog, self.store, restore=True))
+            self._settings_dialog = dialog
+            dialog.connect("destroy", lambda *_: setattr(self, "_settings_dialog", None))
+            dialog.show_all()
+        self._settings_dialog.present()
+        return True
+
     # ------------------------------------------------------------ 快捷键设置
     def show_hotkey_dialog(self) -> bool:
         """打开快捷键设置对话框（托盘菜单 / `clipv shortcut edit` 入口）。
@@ -189,6 +233,9 @@ class Daemon:
             dialog = HotkeyDialog(self.config.get("hotkey.toggle"),
                                   on_save=self._apply_hotkey_setting,
                                   theme=self.config.get("ui.theme"))
+            if self._settings_dialog is not None:
+                dialog.set_transient_for(self._settings_dialog)
+                dialog.set_destroy_with_parent(True)
             dialog.connect("destroy",
                            lambda *_: setattr(self, "_hotkey_dialog", None))
             self._hotkey_dialog = dialog
@@ -291,6 +338,8 @@ class Daemon:
         self.show_panel()
 
     def _cancel_pending(self) -> None:
+        self._write_serial += 1
+        self._clipboard_owner = None
         if self._paste_source:
             GLib.source_remove(self._paste_source)
             self._paste_source = 0
@@ -334,6 +383,10 @@ class Daemon:
     # ------------------------------------------------------------ 剪贴板
     def _on_captured(self, content: str, source_app, source_class,
                      kind: str = "text") -> None:
+        # 当桌面已报告更新时，取消尚未发出的旧粘贴（Wayland 不提供全局窗口句柄）。
+        if self._paste_source:
+            self._cancel_pending()
+            self._content_changed()
         entry, action = self.store.add(content, source_app, source_class,
                                        kind=kind)
         log.debug("记录剪贴板（%s，kind=%s，len=%d，id=%d）",
@@ -347,20 +400,44 @@ class Daemon:
     # ------------------------------------------------------------ 面板确认
     def _on_activated(self, entry, want_paste: bool) -> None:
         self._cancel_pending()
-        # 写回剪贴板（先抑制自身写入，避免被监听回环）
+        if entry.kind == IMAGE_KIND:
+            # 原图解码不阻塞 GTK；再次呼出、切换剪贴板或退出均取消旧请求。
+            from .images import load_pixbuf
+            serial = self._write_serial
+            owner = self.x11.clipboard_owner() if self.x11 else None
+
+            def decoded(pixbuf):
+                if self._shutting_down or serial != self._write_serial:
+                    return False
+                if self.x11 and self.x11.clipboard_owner() != owner:
+                    self._content_changed()
+                    return False
+                if pixbuf is None:
+                    send_notification("ClipV", "图片文件已丢失或损坏，无法复制")
+                    return False
+                self._commit_selection(entry, want_paste, pixbuf)
+                return False
+
+            def worker():
+                GLib.idle_add(decoded, load_pixbuf(entry.content))
+            threading.Thread(target=worker, name="clipv-image-copy", daemon=True).start()
+            return
+        self._commit_selection(entry, want_paste)
+
+    def _commit_selection(self, entry, want_paste, pixbuf=None):
         self.monitor.mark_self_write(entry.content)
         if entry.kind == IMAGE_KIND:
-            if not set_clipboard_image(entry.content):
-                log.warning("图片写回失败（文件缺失/损坏）：%s", entry.content)
-                send_notification("ClipV", "图片文件已不存在，无法复制")
-                return
-            # 回写后 GDK 会重编码 PNG（字节/路径可能变化），登记像素指纹抑制
             self.monitor.mark_self_write_image(entry.content)
+            if not set_clipboard_image(entry.content, pixbuf):
+                return
         else:
             set_clipboard(entry.content)
-        # 置顶（kind 必须随条目保留，避免图片条目退回文本）
-        self.store.add(entry.content, entry.source_app, entry.source_class,
-                       kind=entry.kind)
+        if self.x11 is not None:
+            self._clipboard_owner = self.x11.clipboard_owner()
+        if (entry.id and not self.config.load_error and self.config.db_path() == self.store.path
+                and not is_paused(self.config)):
+            # 已有条目只更新时间，不重新插入已被其他操作删除的记录，也不触发容量裁剪。
+            self.store.promote(entry.id)
 
         if not want_paste or not self.config.get("paste.auto_paste"):
             log.debug("已写回剪贴板（自动粘贴关闭或仅复制）")
@@ -373,6 +450,9 @@ class Daemon:
         if self.panel.is_visible() or self._shutting_down:
             return False
         if self.session.is_x11:
+            if self.x11 is not None and not self._owner_matches():
+                self._content_changed()
+                return False
             # 目标消失或用户已切到第三个窗口时，绝不能向未知窗口粘贴。
             target = self._target_wid
             if (not target or self.x11 is None
@@ -391,9 +471,19 @@ class Daemon:
             return False
         if not self._target_wid or self.x11.active_window() != self._target_wid:
             self._paste_cancelled()
+        elif not self._owner_matches():
+            self._content_changed()
         else:
             self._inject_ctrl_v()
         return False
+
+    def _owner_matches(self):
+        expected = self._clipboard_owner
+        return bool(expected and self.x11.clipboard_owner() == expected)
+
+    @staticmethod
+    def _content_changed():
+        send_notification("ClipV", "剪贴板已变化，已取消本次粘贴")
 
     @staticmethod
     def _paste_cancelled() -> None:
@@ -444,6 +534,15 @@ class Daemon:
         if cmd == "ping":
             return {"ok": True, "data": {"pid": os.getpid(),
                                          "version": __version__}}
+        if cmd == "settings":
+            return {"ok": self.show_settings_dialog()}
+        if cmd == "pause":
+            minutes = request.get("minutes")
+            if type(minutes) is not int or not -1 <= minutes <= 1440:
+                return {"ok": False, "error": "无效的暂停时长"}
+            if not self.set_pause(minutes):
+                return {"ok": False, "error": "未能保存记录策略"}
+            return {"ok": True, "data": pause_label(self.config)}
         if cmd == "toggle":
             self.toggle_panel()
             return {"ok": True}
@@ -467,6 +566,8 @@ class Daemon:
                 "session": self.session.session_type,
                 "desktop": self.session.desktop,
                 "watch_running": self.monitor.watch_running,
+                "paused": is_paused(self.config), "recording": pause_label(self.config),
+                "db_path": self.store.path,
                 "panel_visible": self.panel.is_visible(),
                 "total": total, "pinned": pinned,
                 "hotkey": self.config.get("hotkey.toggle"),
@@ -487,13 +588,22 @@ class Daemon:
                 return {"ok": False, "error": "无效的来源信息"}
             if kind == IMAGE_KIND and not os.path.isfile(content):
                 return {"ok": False, "error": "图片文件不存在"}
+            if self.config.load_error or self.config.db_path() != self.store.path:
+                return {"ok": False, "error": "配置有误或数据目录已更改，请检查配置并重启"}
+            if request.get("source_app") == "cli":
+                from .privacy import is_sensitive
+                if self._paused or (self.config.get("privacy.skip_sensitive") and is_sensitive(content)):
+                    return {"ok": False, "error": "当前采集策略已阻止写入"}
             self.monitor.ingest_external(
                 content, source_app=request.get("source_app"),
                 source_class=request.get("source_class"), kind=kind)
             return {"ok": True}
         if cmd == "clear":
+            if self.config.load_error or self.config.db_path() != self.store.path:
+                return {"ok": False, "error": "数据库配置待确认，请先检查配置并重启"}
             if not isinstance(request.get("all", False), bool):
                 return {"ok": False, "error": "清空范围必须为布尔值"}
+            self.panel.forget_undo()
             if request.get("all"):
                 removed = self.store.clear_all()
             else:
@@ -523,12 +633,20 @@ class Daemon:
 
     def _on_config_tick(self) -> bool:
         self._apply_config()
+        if self._paused != is_paused(self.config):
+            self._sync_pause()
         return True
 
     def _gc_images_tick(self) -> bool:
         """周期清理不再被历史条目引用的图片文件。"""
         try:
-            gc_orphan_images(self.store, grace_seconds=15)
+            if self.config.load_error or self.config.db_path() != self.store.path:
+                return True
+            if self.store.maintain(self.config.get("history.retention_days"),
+                                   self.config.get("history.image_quota_mb")) and self.panel.is_visible():
+                self.panel.reload()
+            if not self.panel.undo_pending:
+                gc_orphan_images(self.store, grace_seconds=30)
         except Exception:
             log.debug("图片清理失败", exc_info=True)
         return True
@@ -537,11 +655,16 @@ class Daemon:
         last_error = self.config.load_error
         changed = self.config.reload_if_changed() or force
         if self.config.load_error and self.config.load_error != last_error:
-            log.warning("配置有误，继续使用上次有效配置：%s", self.config.load_error)
+            log.warning("配置有误，采集已暂停：%s", self.config.load_error)
+            self.monitor.invalidate()
+            send_notification("ClipV", "配置有误，已暂停采集，请通过 clipv config edit 修复")
         if not changed:
             return
+        if self.store.path != self.config.db_path():
+            send_notification("ClipV", "存储位置已变更，请重启切换；已暂停采集和清理")
+            self.monitor.invalidate()
         self.store.max_items = self.config.get("history.max_items")
-        self.panel.refresh_theme()
+        self._sync_pause()
         if self.panel.is_visible():
             self.panel.reload()
         self._grab_hotkey()
@@ -567,6 +690,9 @@ class Daemon:
                 GLib.source_remove(self._gc_source)
                 self._gc_source = 0
             self._cancel_pending()
+            for dialog in (self._settings_dialog, self._hotkey_dialog, self._about_dialog):
+                if dialog:
+                    dialog.destroy()
             self.monitor.stop()
             self.panel.destroy()
             if self.tray is not None:

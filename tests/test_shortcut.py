@@ -66,17 +66,17 @@ class DeBindsToggleTest(unittest.TestCase):
 
 
 class ReloadCustomsTest(unittest.TestCase):
-    """_reload_cinnamon_customs：custom-list 置空再放回以触发 Cinnamon 重载。"""
+    """重载期间始终保留已有的桌面快捷键。"""
 
     def test_toggles_custom_list(self):
         calls = []
         with mock.patch.object(cli, "_gsettings_get",
-                               return_value=["custom0", "custom1"]), \
+                               side_effect=[["custom0", "custom1"], ["custom1", "custom0"]]), \
                 mock.patch.object(cli, "_gsettings_set",
                                   side_effect=lambda s, k, v:
                                   (calls.append((k, v)) or True)):
             self.assertTrue(cli._reload_cinnamon_customs())
-        self.assertEqual(calls, [("custom-list", "[]"),
+        self.assertEqual(calls, [("custom-list", "['custom1', 'custom0']"),
                                  ("custom-list", "['custom0', 'custom1']")])
 
     def test_skips_when_empty(self):

@@ -62,7 +62,12 @@ class TrayIcon:
     def __init__(self, on_show: Callable[[], None],
                  on_quit: Callable[[], None],
                  on_settings: Optional[Callable[[], None]] = None,
-                 on_about: Optional[Callable[[], None]] = None) -> None:
+                 on_about: Optional[Callable[[], None]] = None,
+                 on_pause=None, on_preferences=None) -> None:
+        self._on_pause = on_pause
+        self._on_preferences = on_preferences
+        self._pause_item = None
+        self._paused = False
         self._on_show = on_show
         self._on_quit = on_quit
         self._on_settings = on_settings
@@ -102,11 +107,25 @@ class TrayIcon:
             self._try_status_icon()
         return self
 
+    def set_paused(self, paused: bool) -> None:
+        self._paused = paused
+        if self._pause_item is not None:
+            self._pause_item.set_label("恢复记录" if paused else "暂停记录 15 分钟")
+
     def _build_menu(self) -> Gtk.Menu:
         menu = Gtk.Menu()
         item_show = Gtk.MenuItem(label="显示面板")
         item_show.connect("activate", lambda *_: self._on_show())
         menu.append(item_show)
+        if self._on_pause:
+            self._pause_item = Gtk.MenuItem()
+            self._pause_item.connect("activate", lambda *_: self._on_pause(0 if self._paused else 15))
+            self.set_paused(self._paused)
+            menu.append(self._pause_item)
+        if self._on_preferences:
+            preferences = Gtk.MenuItem(label="设置与数据管理…")
+            preferences.connect("activate", lambda *_: self._on_preferences())
+            menu.append(preferences)
         if self._on_settings is not None:
             item_settings = Gtk.MenuItem(label="设置快捷键…")
             item_settings.connect("activate", lambda *_: self._on_settings())
@@ -203,11 +222,11 @@ class TrayIcon:
 def create_tray(on_show: Callable[[], None],
                 on_quit: Callable[[], None],
                 on_settings: Optional[Callable[[], None]] = None,
-                on_about: Optional[Callable[[], None]] = None
-                ) -> Optional[TrayIcon]:
+                on_about: Optional[Callable[[], None]] = None,
+                on_pause=None, on_preferences=None) -> Optional[TrayIcon]:
     """创建托盘图标；任何失败返回 None（调用方应继续正常工作）。"""
     try:
-        tray = TrayIcon(on_show, on_quit, on_settings, on_about).build()
+        tray = TrayIcon(on_show, on_quit, on_settings, on_about, on_pause, on_preferences).build()
         return tray if tray.available or tray._watch else None
     except Exception as exc:
         log.debug("托盘图标不可用：%s", exc)

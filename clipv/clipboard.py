@@ -33,6 +33,8 @@ from .images import (IMAGE_KIND, is_image_path, load_pixbuf, save_image_file,
                      save_pixbuf_as_png, save_png_bytes, uri_to_path)
 from .session import SessionInfo
 from .store import content_hash
+from .privacy import file_selection, is_paused, is_sensitive
+from .wlclip import is_sensitive_mime
 from .util import truncate_text
 
 if TYPE_CHECKING:
@@ -46,7 +48,7 @@ _WATCH_RETRY_MIN = 5.0     # wl-paste 崩溃后的最小重试间隔
 # 非 PNG 的图片目标（按偏好排序；PNG 目标单独走原始字节直存路径）
 _IMAGE_TARGET_PREF = ("image/jpeg", "image/webp", "image/bmp",
                       "image/tiff", "image/gif", "image/x-bmp")
-_TEXT_TARGETS = ("UTF8_STRING", "text/plain;charset=utf-8",
+_TEXT_TARGETS = ("text/uri-list", "x-special/gnome-copied-files", "UTF8_STRING", "text/plain;charset=utf-8",
                  "text/plain", "TEXT", "STRING")
 _LATIN1_TARGETS = ("TEXT", "STRING")
 
@@ -64,6 +66,7 @@ class ClipboardMonitor:
                  x11=None, on_captured=None, on_degraded=None):
         self.session = session
         self.config = config
+        self._db_path = config.db_path()
         self.x11 = x11
         self._on_captured = on_captured
         self._on_degraded = on_degraded
@@ -167,12 +170,19 @@ class ClipboardMonitor:
             return True
         return False
 
+    def invalidate(self):
+        self._remove_debounce()
+        self._read_gen += 1
+
+    def _blocked(self):
+        return (self._stopping or bool(self.config.load_error) or is_paused(self.config)
+                or self.config.db_path() != self._db_path)
+
     # ------------------------------------------------------------ X11 触发
     def _on_owner_change(self, _clipboard, _event) -> None:
-        self._remove_debounce()
-        # 事件到达就让旧任务失效，并在用户切换窗口前判断来源。敏感应用的
-        # 内容不能等图片已经写入磁盘后才过滤。
-        self._read_gen += 1
+        self.invalidate()
+        if self._blocked():
+            return
         self._source = (None, None)
         if self.x11 is not None:
             try:
@@ -219,10 +229,11 @@ class ClipboardMonitor:
                     gen, source_app, source_class = nxt
                 if self._stopping:
                     break
-                if gen != self._read_gen:
+                if gen != self._read_gen or self._blocked():
                     continue
                 try:
-                    capture = self._capture_from_reader(self._reader)
+                    capture = self._capture_from_reader(
+                        self._reader, lambda: gen != self._read_gen or self._blocked())
                 except Exception:
                     if not self._read_warned:
                         self._read_warned = True
@@ -307,7 +318,7 @@ class ClipboardMonitor:
         return capture
 
     @staticmethod
-    def _capture_from_reader(reader) -> Optional[_Capture]:
+    def _capture_from_reader(reader, cancelled=lambda: False) -> Optional[_Capture]:
         """工作线程：按既有语义从选区读取并生成待记录条目。
 
         图像优先：优先 image/png 原始字节直存（免重编码）；其余图片
@@ -317,11 +328,11 @@ class ClipboardMonitor:
         if not targets:
             return None
         target_set = set(targets)
-        if "x-kde-passwordManagerHint" in target_set:
+        if cancelled() or any(is_sensitive_mime(t) for t in targets):
             return None
         if "image/png" in target_set:
             raw = reader.fetch("image/png")
-            if raw:
+            if raw and not cancelled():
                 path = save_png_bytes(raw)
                 if path:
                     return _Capture(IMAGE_KIND, path)
@@ -334,13 +345,14 @@ class ClipboardMonitor:
             raw = reader.fetch(other)
             if raw:
                 pixbuf = ClipboardMonitor._decode_image_bytes(raw)
-                if pixbuf is not None:
+                if pixbuf is not None and not cancelled():
                     path = save_pixbuf_as_png(pixbuf)
                     if path:
                         return _Capture(IMAGE_KIND, path)
         content = ClipboardMonitor._read_text_from_reader(reader, target_set)
-        if content:
-            path = uri_to_path(content)
+        if content and not cancelled():
+            uri = file_selection(content)
+            path = uri_to_path(uri) if uri else None
             if path and is_image_path(path):
                 saved = save_image_file(path)
                 if saved:
@@ -364,9 +376,12 @@ class ClipboardMonitor:
     def _read_clipboard(self) -> bool:
         self._debounce_source = 0
         clipboard = self._clipboard
-        if clipboard is None:
+        if clipboard is None or self._blocked():
             return False
         try:
+            success, targets = clipboard.wait_for_targets()
+            if not success or any(is_sensitive_mime(atom.name()) for atom in targets):
+                return False
             # 图像数据优先（截图工具/浏览器复制图片时常同时携带文本）
             if clipboard.wait_is_image_available():
                 pixbuf = clipboard.wait_for_image()
@@ -388,8 +403,9 @@ class ClipboardMonitor:
 
     def _capture_image_file(self, content: str) -> bool:
         """剪贴板文本为单个图片文件路径/URI 时，转存为图片条目。"""
-        path = uri_to_path(content)
-        if not path or not is_image_path(path):
+        uri = file_selection(content)
+        path = uri_to_path(uri) if uri else None
+        if self._blocked() or not path or not is_image_path(path):
             return False
         saved = save_image_file(path)
         if not saved:
@@ -462,7 +478,10 @@ class ClipboardMonitor:
                           source_class: Optional[str] = None,
                           kind: str = "text") -> None:
         """外部内容（GTK 信号、_ingest 或 IPC add）统一去噪后上报。"""
-        if not isinstance(content, str) or "\x00" in content:
+        if not isinstance(content, str) or "\x00" in content or self._blocked():
+            return
+        if (kind != IMAGE_KIND and self.config.get("privacy.skip_sensitive")
+                and is_sensitive(content)):
             return
         if not content.strip():
             return  # 纯空白无记录价值
@@ -506,12 +525,13 @@ def set_clipboard(content: str) -> None:
     clipboard.store()
 
 
-def set_clipboard_image(path: str) -> bool:
+def set_clipboard_image(path: str, pixbuf=None) -> bool:
     """写回图片到系统剪贴板（调用前需先 mark_self_write）。
 
     返回是否成功；图片文件缺失/损坏时返回 False。
     """
-    pixbuf = load_pixbuf(path)
+    if pixbuf is None:
+        pixbuf = load_pixbuf(path)
     if pixbuf is None:
         return False
     clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)

@@ -88,8 +88,15 @@ class HotkeyDialog(Gtk.Dialog):
         self._value = current
 
         self.set_icon_name("clipv")
-        self.set_default_size(454, -1)
+        monitor = self.get_display().get_primary_monitor() or self.get_display().get_monitor(0)
+        available = monitor.get_workarea().width if monitor else 500
+        self.set_default_size(min(454, max(300, available - 20)), -1)
         area = dialog_area(self, theme)
+        self._compact = available < 475
+        if self._compact:
+            self.set_border_width(3)
+            area.set_margin_start(2)
+            area.set_margin_end(2)
         header = Gtk.Box(spacing=10)
         header.add(styled(symbol("input-keyboard", 22), "group-icon"))
         header.add(styled(Gtk.Label(label="呼出剪贴板"), "heading"))
@@ -121,7 +128,12 @@ class HotkeyDialog(Gtk.Dialog):
         self._status.get_style_context().remove_class("cv-error")
         for child in self._keys.get_children():
             child.destroy()
-        for i, key in enumerate(self._value.split("+")):
+        parts = self._value.split("+")
+        if len(parts) > (2 if self._compact else 3):
+            self._keys.add(styled(Gtk.Label(label=self._value, wrap=True), "group-icon"))
+            self._keys.show_all()
+            return
+        for i, key in enumerate(parts):
             if i:
                 self._keys.add(styled(Gtk.Label(label="+"), "caption"))
             self._keys.add(styled(Gtk.Label(label=key), "big-key"))

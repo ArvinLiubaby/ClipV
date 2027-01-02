@@ -9,6 +9,7 @@ import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
 VALID_THEMES = ("auto", "dark", "light")
+VALID_DENSITIES = ("standard", "compact")
 
 #: 默认配置。storage.path 为空表示使用 `default_db_path()`。
 DEFAULTS: Dict[str, Any] = {
@@ -18,6 +19,8 @@ DEFAULTS: Dict[str, Any] = {
     "history": {
         "max_items": 100,             # 非固定条目保留上限（F-10/F-14）
         "max_item_kb": 512,           # 单条内容上限，超限截断
+        "retention_days": 0,          # 0 表示不过期
+        "image_quota_mb": 0,          # 0 表示不限制图片占用
     },
     "paste": {
         "auto_paste": True,           # 确认后自动模拟粘贴（类似 Win+V）
@@ -31,9 +34,17 @@ DEFAULTS: Dict[str, Any] = {
     },
     "ui": {
         "theme": "auto",              # auto | dark | light
+        "density": "standard",
+        "width": 0,                   # 宽高单独设为 0 时自适应
+        "height": 0,
+        "collapse_pinned": False,
+    },
+    "privacy": {
+        "skip_sensitive": False,
+        "pause_until": 0,             # -1 手动恢复，0 正常，正值为截止时间戳（秒）
     },
     "daemon": {
-        "poll_interval_ms": 350,      # 剪贴板轮询防抖
+        "poll_interval_ms": 100,      # 剪贴板轮询防抖
     },
 }
 
@@ -138,11 +149,16 @@ class ConfigError(Exception):
     pass
 
 
-_INT_RANGES = {
+INT_RANGES = {
     "history.max_items": (1, 10000),
     "history.max_item_kb": (1, 10240),
+    "history.retention_days": (0, 3650),
+    "history.image_quota_mb": (0, 1048576),
     "paste.delay_ms": (0, 3000),
     "daemon.poll_interval_ms": (100, 5000),
+    "privacy.pause_until": (-1, 253402300799),
+    "ui.width": (360, 1440),
+    "ui.height": (420, 1600),
 }
 _INVALID_TEXT = re.compile(r"[\x00\ud800-\udfff]")
 
@@ -163,8 +179,8 @@ def _validate_value(key: str, value: Any) -> Any:
         except ValueError as exc:
             raise ConfigError(str(exc)) from exc
         return format_hotkey(mods, main)
-    if key in _INT_RANGES:
-        low, high = _INT_RANGES[key]
+    if key in INT_RANGES:
+        low, high = INT_RANGES[key]
         if isinstance(value, float) and value.is_integer():
             value = int(value)
         if isinstance(value, str):
@@ -172,10 +188,12 @@ def _validate_value(key: str, value: Any) -> Any:
                 value = int(value)
             except ValueError as exc:
                 raise ConfigError(f"{key} 必须是整数") from exc
-        if type(value) is not int or not low <= value <= high:
-            raise ConfigError(f"{key} 应为 {low}-{high} 之间的整数")
+        auto = key in ("ui.width", "ui.height")
+        if type(value) is not int or not (low <= value <= high or (auto and value == 0)):
+            extra = "0 或 " if auto else ""
+            raise ConfigError(f"{key} 应为 {extra}{low}-{high} 之间的整数")
         return value
-    if key == "paste.auto_paste":
+    if key in ("paste.auto_paste", "ui.collapse_pinned", "privacy.skip_sensitive"):
         if isinstance(value, (bool, int)) and value in (0, 1):
             return bool(value)
         if isinstance(value, str):
@@ -184,7 +202,7 @@ def _validate_value(key: str, value: Any) -> Any:
                 return False
             if value in ("true", "1", "yes", "on"):
                 return True
-        raise ConfigError("paste.auto_paste 应为 true 或 false")
+        raise ConfigError(f"{key} 应为 true 或 false")
     if key == "ignore.apps":
         if isinstance(value, str):
             value = [s for s in re.split(r"[,\s]+", value) if s]
@@ -195,9 +213,10 @@ def _validate_value(key: str, value: Any) -> Any:
         if not _valid_text(value):
             raise ConfigError("storage.path 必须是有效字符串")
         return os.path.expanduser(value.strip())
-    if key == "ui.theme":
-        if value not in VALID_THEMES:
-            raise ConfigError(f"ui.theme 应为 {'/'.join(VALID_THEMES)} 之一")
+    if key in ("ui.theme", "ui.density"):
+        choices = VALID_THEMES if key == "ui.theme" else VALID_DENSITIES
+        if value not in choices:
+            raise ConfigError(f"{key} 应为 {'/'.join(choices)} 之一")
         return value
     raise ConfigError(f"未知配置项：{key}")
 
@@ -222,6 +241,8 @@ class Config:
 
     def db_path(self) -> str:
         custom = self.get("storage.path")
+        if custom and not os.path.isabs(custom):
+            raise ConfigError("存储位置是相对路径，请用 clipv config edit 指定原库的绝对路径")
         return custom or default_db_path()
 
     # ------------------------------------------------------ 文件
@@ -251,6 +272,11 @@ class Config:
             self.load_error = f"配置读取失败：{exc}"
             return
 
+        # 旧版自动写入的 350ms 默认值仅在旧配置结构中迁移；不回写磁盘。
+        old_daemon = raw.get("daemon")
+        if ("privacy" not in raw and isinstance(old_daemon, dict)
+                and old_daemon.get("poll_interval_ms") == 350):
+            old_daemon["poll_interval_ms"] = DEFAULTS["daemon"]["poll_interval_ms"]
         # 保留扩展字段；仅用已通过校验的值覆盖各项默认值。
         errors = []
         for section, defaults in DEFAULTS.items():
@@ -266,6 +292,8 @@ class Config:
                     errors.append(f"{key}: {exc}")
                     values[name] = copy.deepcopy(default)
             raw[section] = values
+        if raw["storage"]["path"] and not os.path.isabs(raw["storage"]["path"]):
+            errors.append("storage.path 必须是绝对路径；请将原库完整路径写入配置后重启")
         self.data = raw
         self.load_error = "；".join(errors)
 
@@ -313,10 +341,24 @@ class Config:
 
     def set(self, key: str, value: Any) -> Any:
         """校验并写入配置项（点号键），随后原子保存。返回归一化后的值。"""
-        normalized = _validate_value(key, value)
-        section, name = key.split(".")
+        return self.set_many({key: value})[key]
+
+    def set_many(self, values: Dict[str, Any]) -> Dict[str, Any]:
+        """先校验全部变更，再一次性保存；失败时保留原配置。"""
+        if self.load_error:
+            raise ConfigError("配置文件有误，请先修复或备份后重置。原配置未覆盖。")
+        normalized = {key: _validate_value(key, value) for key, value in values.items()}
+        path = normalized.get("storage.path")
+        if path and not os.path.isabs(path):
+            raise ConfigError("请指定数据库的绝对路径")
+        if not normalized:
+            return {}
         previous = self.data
-        self.data = {**previous, section: {**previous.get(section, {}), name: normalized}}
+        updated = previous.copy()
+        for key, value in normalized.items():
+            section, name = key.split(".")
+            updated[section] = {**updated.get(section, {}), name: value}
+        self.data = updated
         try:
             self.save()
         except BaseException:

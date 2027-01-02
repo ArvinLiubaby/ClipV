@@ -55,6 +55,34 @@ class ConfigFileTest(unittest.TestCase):
         self.assertEqual(fresh.get("ignore.apps"), ["foo", "bar", "baz"])
         self.assertEqual(fresh.get("hotkey.toggle"), "Ctrl+Shift+V")
 
+    def test_set_many_validates_before_one_write_and_rolls_back(self):
+        cfg = Config.load(self.path)
+        with patch.object(cfg, "save", wraps=cfg.save) as save:
+            with self.assertRaises(ConfigError):
+                cfg.set_many({"ui.width": 480, "ui.height": 419})
+            save.assert_not_called()
+            self.assertEqual(cfg.get("ui.width"), 0)
+            changes = cfg.set_many({"ui.width": "480", "ui.height": 620,
+                                    "privacy.skip_sensitive": "yes"})
+            save.assert_called_once_with()
+        self.assertEqual(changes["ui.width"], 480)
+        self.assertIs(changes["privacy.skip_sensitive"], True)
+        with patch("clipv.config.os.replace", side_effect=OSError("mock")):
+            with self.assertRaises(OSError):
+                cfg.set_many({"ui.width": 720, "privacy.skip_sensitive": False})
+        for key, value in changes.items():
+            self.assertEqual(cfg.get(key), value)
+            self.assertEqual(Config.load(self.path).get(key), value)
+
+    def test_panel_dimensions_are_auto_or_in_range(self):
+        cfg = Config.load(self.path)
+        for key, low, high in (("ui.width", 360, 1440), ("ui.height", 420, 1600)):
+            for value in (0, low, high):
+                self.assertEqual(cfg.set(key, value), value)
+            for invalid in (False, -1, 1, low - 1, high + 1):
+                with self.subTest(key=key, invalid=invalid), self.assertRaises(ConfigError):
+                    cfg.set(key, invalid)
+
     def test_set_invalid_raises(self):
         cfg = Config.load(self.path)
         with self.assertRaises(ConfigError):

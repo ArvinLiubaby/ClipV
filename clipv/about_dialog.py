@@ -17,7 +17,8 @@ class AboutDialog(Gtk.Dialog):
     def __init__(self, theme: str = "auto") -> None:
         super().__init__(title=f"关于 {__app_name__}")
         self.set_icon_name(_resolve_icon_name())
-        self.set_default_size(420, -1)
+        monitor = self.get_display().get_primary_monitor() or self.get_display().get_monitor(0)
+        self.set_default_size(min(420, monitor.get_workarea().width - 20) if monitor else 420, -1)
         area = dialog_area(self, theme)
         area.set_spacing(7)
         area.add(brand(68))

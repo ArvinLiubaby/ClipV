@@ -10,7 +10,10 @@
 from __future__ import annotations
 
 import logging
-from typing import Dict, Optional, Tuple
+import threading
+import time
+from collections import OrderedDict
+from typing import Optional, Tuple
 
 import cairo
 
@@ -75,8 +78,12 @@ class ImagePreview:
         self._image: Optional[Gtk.Image] = None
         self._timer_id = 0
         self._pending: Optional[str] = None
-        self._cache: Dict[str, GdkPixbuf.Pixbuf] = {}
-        self._cache_order = []
+        self._cache = OrderedDict()
+        self._serial = 0
+        self._active_load = False
+        self._queued = None
+        self._disposed = False
+        self._last_error = (None, 0.0)
         self._card_bg = _CARD_BG
         self._card_border = _CARD_BORDER
         self._enabled = True
@@ -111,6 +118,8 @@ class ImagePreview:
             GLib.source_remove(self._timer_id)
             self._timer_id = 0
         self._pending = None
+        self._serial += 1
+        self._queued = None
 
     def hide(self) -> None:
         """取消待弹出并立即隐藏（移开 / 面板隐藏 / 列表重建 / 滚动）。"""
@@ -122,16 +131,60 @@ class ImagePreview:
         self._timer_id = 0
         path, self._pending = self._pending, None
         if path:
-            self.show_for(path)
+            if path in self._cache:
+                self.show_for(path)
+            else:
+                self._request(path, None)
+        return False
+
+    def get_tooltip_async(self, path, widget):
+        cached = self._cache.get(path)
+        if cached is not None:
+            self._cache.move_to_end(path)
+            return cached
+        self._request(path, widget)
+        return None
+
+    def _request(self, path, widget):
+        failed, when = self._last_error
+        if self._disposed or (path == failed and time.monotonic() - when < 3):
+            return
+        request = (self._serial, path, widget)
+        if self._active_load:
+            self._queued = request
+            return
+        self._active_load = True
+
+        def decode():
+            pixbuf = self._decode(path)
+            if not self._disposed:
+                GLib.idle_add(self._ready, *request, pixbuf)
+        threading.Thread(target=decode, name="clipv-hover", daemon=True).start()
+
+    def _ready(self, serial, path, widget, pixbuf):
+        self._active_load = False
+        if self._disposed:
+            return False
+        next_request, self._queued = self._queued, None
+        if pixbuf is None:
+            self._last_error = path, time.monotonic()
+        elif serial == self._serial:
+            self._put(path, pixbuf)
+            if widget is None and self._enabled:
+                self.show_for(path)
+            elif widget is not None and widget.get_mapped():
+                Gtk.Tooltip.trigger_tooltip_query(widget.get_display())
+        if next_request and next_request[0] == self._serial and next_request[1] not in self._cache:
+            self._request(*next_request[1:])
         return False
 
     def dispose(self) -> None:
+        self._disposed = True
         self.set_enabled(False)
         if self._win is not None:
             self._win.destroy()
             self._win = self._image = None
         self._cache.clear()
-        self._cache_order.clear()
 
     # ------------------------------------------------------ 显示
     def show_for(self, path: str) -> bool:
@@ -155,10 +208,25 @@ class ImagePreview:
         return self._load(path)
 
     def _load(self, path: str) -> Optional[GdkPixbuf.Pixbuf]:
-        """加载并按 fit 框缩放（不放大）；带 FIFO 缓存。"""
+        """同步接口仅供缓存命中或显式请求；鼠标悬停用后台解码。"""
         cached = self._cache.get(path)
         if cached is not None:
+            self._cache.move_to_end(path)
             return cached
+        pixbuf = self._decode(path)
+        if pixbuf is not None:
+            self._put(path, pixbuf)
+        return pixbuf
+
+    def _put(self, path, pixbuf):
+        self._cache[path] = pixbuf
+        self._cache.move_to_end(path)
+        while len(self._cache) > _CACHE_LIMIT or sum(
+                p.get_byte_length() for p in self._cache.values()) > 4 * 1024 * 1024:
+            self._cache.popitem(last=False)
+
+    @staticmethod
+    def _decode(path):
         try:
             info = GdkPixbuf.Pixbuf.get_file_info(path)
             if info is None or info[1] <= 0 or info[2] <= 0:
@@ -171,11 +239,6 @@ class ImagePreview:
         except Exception as exc:            # 文件缺失 / 解码失败
             log.debug("预览加载失败 %s：%s", path, exc)
             return None
-        self._cache[path] = pixbuf
-        self._cache_order.append(path)
-        while len(self._cache_order) > _CACHE_LIMIT:
-            old = self._cache_order.pop(0)
-            self._cache.pop(old, None)
         return pixbuf
 
     def _position(self, iw: int, ih: int) -> Tuple[int, int]:

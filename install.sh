@@ -29,13 +29,15 @@ check_pkg() {
     >/dev/null 2>&1 || MISSING+=("python3-gi gir1.2-gtk-3.0")
 check_pkg "cairo" "python3-gi-cairo"
 check_pkg "Xlib" "python3-xlib"
+check_pkg "nacl.bindings.crypto_secretstream" "python3-nacl"
+check_pkg "PIL.Image" "python3-pil"
 
 if [ ${#MISSING[@]} -gt 0 ]; then
     echo "错误：缺少系统依赖，请先安装：" >&2
     echo "    sudo apt install ${MISSING[*]}" >&2
     exit 1
 fi
-echo "==> 系统依赖检查通过（GTK3 / PyGObject / python-xlib）"
+echo "==> 系统依赖检查通过（GTK3 / PyGObject / python-xlib / PyNaCl / Pillow）"
 
 # 2) 生成可执行入口：包装脚本直接调系统 python3（开发模式，源码即运行）
 mkdir -p "$BIN_DIR"

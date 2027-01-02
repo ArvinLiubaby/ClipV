@@ -1,19 +1,14 @@
 """图片存储模块单元测试（仅需 GdkPixbuf，无显示环境要求）。"""
-import atexit
 import os
-import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
-# 必须在导入 clipv 之前重定向环境（图片仓库指向隔离的临时目录）
-_TMP = tempfile.mkdtemp(prefix="clipv-images-")
-atexit.register(shutil.rmtree, _TMP, ignore_errors=True)
-os.environ["XDG_DATA_HOME"] = os.path.join(_TMP, "data")
-
-from clipv.images import (gc_orphan_images, images_dir, is_image_path,  # noqa: E402
+from clipv.config import Config, data_dir, default_db_path
+from clipv.images import (PNG_SIGNATURE, gc_orphan_images, images_dir, is_image_path,
                           png_size, save_image_file, save_pixbuf_as_png,
-                          uri_to_path)
-from clipv.store import Store  # noqa: E402
+                          save_png_bytes, uri_to_path)
+from clipv.store import Store
 
 try:
     import gi
@@ -49,8 +44,9 @@ class UriTest(unittest.TestCase):
         self.assertIsNone(uri_to_path("file:///nonexistent/x.png"))
 
     def test_percent_encoded_uri(self):
-        directory = tempfile.mkdtemp()
-        path = os.path.join(directory, "a b.png")
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = os.path.join(directory.name, "a b.png")
         with open(path, "wb") as fh:
             fh.write(b"x")
         uri = "file://" + path.replace(" ", "%20")
@@ -68,23 +64,105 @@ class ImagePathTest(unittest.TestCase):
 
 class PngSizeTest(unittest.TestCase):
     def test_invalid_or_missing(self):
-        bad = os.path.join(_TMP, "not-a.png")
-        with open(bad, "wb") as fh:
+        with tempfile.NamedTemporaryFile(suffix=".png") as fh:
             fh.write(b"hello world" * 4)
-        self.assertIsNone(png_size(bad))
-        self.assertIsNone(png_size(os.path.join(_TMP, "missing.png")))
+            fh.flush()
+            self.assertIsNone(png_size(fh.name))
+        self.assertIsNone(png_size(fh.name))
+
+
+class ImageTestCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        env = patch.dict(os.environ, HOME=self.tmp.name,
+                         XDG_DATA_HOME=os.path.join(self.tmp.name, "data"),
+                         XDG_CONFIG_HOME=os.path.join(self.tmp.name, "cfg"))
+        env.start()
+        self.addCleanup(env.stop)
+        self.store = Store()
+        self.addCleanup(self.store.close)
+
+
+class ImageNamespaceTest(ImageTestCase):
+    def test_default_and_custom_databases_never_collect_each_other(self):
+        raw = PNG_SIGNATURE + b"sample"
+        path = save_png_bytes(raw)
+        self.assertEqual(os.path.dirname(path), images_dir(default_db_path()))
+        self.store.add(path, kind="image")
+        other = Store(os.path.join(self.tmp.name, "history.db"))
+        self.addCleanup(other.close)
+        Config().set("storage.path", other.path)
+        copied = save_png_bytes(raw)
+        self.assertEqual(copied, save_png_bytes(raw, db_path=other.path))
+        self.assertEqual(images_dir(), images_dir(other.path))
+        self.assertNotEqual(path, copied)
+        other.add(copied, kind="image")
+        self.store.clear_all()
+        self.assertEqual(gc_orphan_images(self.store), 1)
+        self.assertFalse(os.path.exists(path))
+        self.assertTrue(os.path.exists(copied))
+        Config().set("storage.path", "")
+        self.assertEqual(gc_orphan_images(self.store), 0)
+        self.assertTrue(os.path.exists(copied))
+        other.clear_all()
+        self.assertEqual(gc_orphan_images(other), 1)
+
+    def test_explicit_cross_library_reference_copies_only_verified_png(self):
+        raw = PNG_SIGNATURE + b"shared"
+        path = save_png_bytes(raw)
+        other = Store(os.path.join(self.tmp.name, "other.db"))
+        self.addCleanup(other.close)
+        entry, _ = other.add(path, kind="image")
+        self.assertEqual(os.path.dirname(entry.content), images_dir(other.path))
+        self.assertNotEqual(os.stat(path).st_ino, os.stat(entry.content).st_ino)
+        self.assertEqual(os.listdir(images_dir()), [os.path.basename(path)])
+        self.assertEqual(other.add(entry.content, kind="image")[1], "promoted")
+        with open(path, "wb") as file:
+            file.write(PNG_SIGNATURE + b"corrupt")
+        with self.assertRaises(ValueError):
+            other.add(path, kind="image")
+        self.assertEqual(gc_orphan_images(self.store), 1)
+        with open(entry.content, "rb") as file:
+            self.assertEqual(file.read(), raw)
+        self.assertEqual(other.image_paths(), [entry.content])
+
+    def test_legacy_root_and_absolute_paths_untouched(self):
+        save_png_bytes(PNG_SIGNATURE + b"new")
+        legacy = os.path.join(data_dir(), "images", "a" * 64 + ".png")
+        with open(legacy, "wb") as fh:
+            fh.write(PNG_SIGNATURE + b"old")
+        entry, _ = self.store.add(legacy, kind="image")
+        self.assertEqual(self.store.get(entry.id).content, legacy)
+        self.store.clear_all()
+        self.assertEqual(gc_orphan_images(self.store), 1)
+        self.assertTrue(os.path.isfile(legacy))
+
+    def test_symlinked_namespace_cannot_target_another_library(self):
+        path = save_png_bytes(PNG_SIGNATURE + b"sample")
+        alias = os.path.join(self.tmp.name, "alias.db")
+        os.symlink(self.store.path, alias)
+        self.assertEqual(images_dir(alias), images_dir())
+        other = Store(os.path.join(self.tmp.name, "other.db"))
+        self.addCleanup(other.close)
+        os.symlink(images_dir(), images_dir(other.path))
+        self.assertEqual(gc_orphan_images(other), 0)
+        with self.assertLogs("clipv.images", level="WARNING"):
+            self.assertIsNone(save_png_bytes(PNG_SIGNATURE, other.path))
+        self.assertTrue(os.path.exists(path))
+
+    def test_private_directory_and_deduplicated_file(self):
+        raw = PNG_SIGNATURE + b"private"
+        path = save_png_bytes(raw, self.store.path)
+        os.chmod(images_dir(), 0o755)
+        os.chmod(path, 0o644)
+        self.assertEqual(save_png_bytes(raw), path)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(images_dir()).st_mode & 0o777, 0o700)
 
 
 @unittest.skipUnless(_HAS_PIXBUF, "需要 GdkPixbuf")
-class ImageStoreTest(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.store = Store(path=os.path.join(self.tmp.name, "history.db"),
-                           max_items=50)
-
-    def tearDown(self):
-        self.store.close()
-        self.tmp.cleanup()
+class ImageStoreTest(ImageTestCase):
 
     def test_save_dedupe_and_size(self):
         pixbuf = _make_pixbuf(16, 12)

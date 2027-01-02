@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import argparse
 import ast
+import getpass
 import json
+import tempfile
 import os
 import shutil
 import sqlite3
@@ -22,6 +24,7 @@ from .config import Config, ConfigError
 from .images import (IMAGE_KIND, gc_orphan_images, is_image_path, png_size,
                      save_image_bytes, save_image_file, save_png_bytes,
                      uri_to_path)
+from .privacy import file_selection, is_paused, is_sensitive, pause_label, pause_until
 from .store import open_store
 from .util import relative_time, setup_logging, truncate_text
 
@@ -108,17 +111,29 @@ def cmd_toggle(_args) -> int:
 
 def cmd_list(args) -> int:
     config = Config.load()
+    if config.load_error:
+        raise ConfigError(config.load_error)
     store = open_store(config)
     try:
         if args.limit < 0:
             _err("条数不能为负数")
             return 1
-        entries = store.list(query=args.query, limit=args.limit)
+        if args.query or getattr(args, "category", "all") != "all" or getattr(args, "days", 0):
+            days = getattr(args, "days", 0)
+            if not 0 <= days <= 3650:
+                return _fail({"error": "时间范围应为 0–3650 天"})
+            result = store.search_previews(args.query or "", getattr(args, "category", "all"),
+                                           time.time() - days * 86400 if days else 0)
+            matches = result[:args.limit] if args.limit else result
+            entries = [item for r in matches if (item := store.get(r.id)) is not None]
+        else:
+            entries = store.list(limit=args.limit)
         if args.json:
             print(json.dumps([
                 {"id": e.id, "kind": e.kind, "content": e.content,
                  "pinned": e.pinned, "captured_at": e.captured_at,
-                 "source_app": e.source_app}
+                 "source_app": e.source_app, "category": e.category, "title": e.title,
+                 "group_name": e.group_name, "rank": e.rank, "note": e.note}
                 for e in entries], ensure_ascii=False, indent=2))
             return 0
         if not entries:
@@ -142,6 +157,9 @@ def cmd_list(args) -> int:
 
 
 def cmd_clear(args) -> int:
+    cfg = Config.load()
+    if cfg.load_error:
+        raise ConfigError(cfg.load_error)
     if args.all and not args.yes:
         if sys.stdin.isatty():
             answer = input("将清空全部历史（含固定条目），确认？[y/N] ")
@@ -161,6 +179,8 @@ def cmd_clear(args) -> int:
     except ipc.IpcNotRunning:
         pass
     config = Config.load()
+    if config.load_error:
+        raise ConfigError(config.load_error)
     store = open_store(config)
     try:
         removed = store.clear_all() if args.all else store.clear_unpinned()
@@ -173,6 +193,8 @@ def cmd_clear(args) -> int:
 
 def cmd_add(args) -> int:
     config = Config.load()
+    if config.load_error or is_paused(config):
+        return _fail({"error": "配置有误或记录已暂停，未添加"})
     max_bytes = config.get("history.max_item_kb") * 1024
     if args.text is not None:
         content = args.text
@@ -180,6 +202,8 @@ def cmd_add(args) -> int:
         raw = sys.stdin.buffer.read(max_bytes + 4)
         content = raw.decode("utf-8", errors="replace")
     content = truncate_text(content.rstrip("\n"), max_bytes)
+    if config.get("privacy.skip_sensitive") and is_sensitive(content):
+        return _fail({"error": "已跳过疑似敏感文本"})
     if not content.strip() or "\x00" in content:
         _err("内容为空或包含二进制数据，未添加")
         return 1
@@ -229,7 +253,8 @@ def _ingest_capture(mime: str, raw: bytes):
         return (IMAGE_KIND, saved) if saved else None
     if not text.strip():
         return None
-    path = uri_to_path(text)
+    uri = file_selection(text)
+    path = uri_to_path(uri) if uri else None
     if path and is_image_path(path):
         saved = save_image_file(path)
         if saved:
@@ -257,6 +282,10 @@ def _submit_ingest(kind: str, content: str) -> None:
         config = Config.load()
         if kind == "text":
             content = truncate_text(content, config.get("history.max_item_kb") * 1024)
+    config.reload_if_changed()
+    if config.load_error or is_paused(config) or (
+            kind == "text" and config.get("privacy.skip_sensitive") and is_sensitive(content)):
+        return
     store = open_store(config)
     try:
         store.add(content, kind=kind)
@@ -276,6 +305,10 @@ def cmd_ingest(_args) -> int:
     state = os.environ.get("CLIPBOARD_STATE", "").strip().lower()
     mime = os.environ.get("CLIPBOARD_TYPE", "").strip()
     if state not in ("", "data") or wlclip.is_sensitive_mime(mime):
+        return 0
+    # 暂停期间必须在读取 stdin、补读、写 PNG 之前返回；损坏的配置不可降级为采集。
+    policy = Config.load()
+    if policy.load_error or is_paused(policy):
         return 0
     image = wlclip.is_image_mime(mime)
     types = [] if image and state else wlclip.list_types()
@@ -310,6 +343,10 @@ def cmd_ingest(_args) -> int:
     if capture is None:
         return 0
     kind, content = capture
+    policy.reload_if_changed()
+    if policy.load_error or is_paused(policy) or (
+            kind == "text" and policy.get("privacy.skip_sensitive") and is_sensitive(content)):
+        return 0
     try:
         _submit_ingest(kind, content)
     except Exception as exc:  # wl-paste --watch 子进程失败不应影响桌面
@@ -372,6 +409,8 @@ def cmd_config(args) -> int:
         return 0
     if sub == "set":
         config = Config.load()
+        if config.load_error:
+            raise ConfigError("配置有误，请先用 clipv config edit 修复；原文件未覆盖")
         value: Any = args.value
         try:
             value = json.loads(args.value)
@@ -384,10 +423,22 @@ def cmd_config(args) -> int:
             return 1
         print(f"{args.key} = "
               f"{normalized if isinstance(normalized, str) else json.dumps(normalized, ensure_ascii=False)}")
+        if args.key == "storage.path":
+            print("数据库位置将在下次启动时生效；切换前请备份，退出旧进程后再启动。")
+        if args.key in ("history.retention_days", "history.image_quota_mb") and normalized:
+            print("已启用本地历史清理策略，固定与片段除外。")
         _notify_daemon_reload()
         return 0
     if sub == "reset":
         config = Config.load()
+        if os.path.isfile(path):
+            with open(path, "rb") as src, tempfile.NamedTemporaryFile(
+                    dir=os.path.dirname(path), prefix="config-before-reset-", suffix=".json", delete=False) as copy:
+                shutil.copyfileobj(src, copy)
+                copy.flush()
+                os.fsync(copy.fileno())
+                print(f"原配置已备份到 {copy.name}")
+        config.load_error = ""
         config.data = json.loads(json.dumps(cfg_mod.DEFAULTS))
         config.save()
         print("配置已重置为默认值")
@@ -516,9 +567,7 @@ def _reload_cinnamon_customs() -> bool:
     """触发 Cinnamon 重新加载自定义快捷键。
 
     Cinnamon 的 keybindingManager 只在 custom-list 变化时重建各条目的
-    注册；直接修改已有条目的 binding/command（custom-list 未变）不会
-    生效，表现为快捷键仍执行旧命令（内存缓存）。这里把 custom-list
-    临时置空再放回以触发重载，使磁盘上的最新配置立即生效。
+    注册。只在有多个项目时交换次序，不把其他程序的绑定移出列表。
     """
     schema = "org.cinnamon.desktop.keybindings"
     custom_list = _gsettings_get(schema, "custom-list") or []
@@ -526,9 +575,16 @@ def _reload_cinnamon_customs() -> bool:
         custom_list = [custom_list]
     if not custom_list:
         return True
-    ok = _gsettings_set(schema, "custom-list", repr([]))
-    ok = _gsettings_set(schema, "custom-list", repr(custom_list)) and ok
-    return ok
+    # 不清空整张桌面快捷键表。多条时通过变更顺序触发；只有一条时避免
+    # 未成功写回导致绑定丢失，交给桌面自身的键变化监听和自主注册兜底。
+    if not isinstance(custom_list, list) or len(custom_list) == 1:
+        return True
+    reordered = custom_list[1:] + custom_list[:1]
+    if not _gsettings_set(schema, "custom-list", repr(reordered)):
+        return False
+    if _gsettings_get(schema, "custom-list") != reordered:
+        return False  # 其他设置窗口同时修改，切勿覆盖
+    return _gsettings_set(schema, "custom-list", repr(custom_list))
 
 
 def de_binds_toggle(hotkey: str) -> bool:
@@ -945,7 +1001,10 @@ def cmd_doctor(_args) -> int:
           + (f"（⚠ {config.load_error}）" if config.load_error else "（✓）"))
 
     db_path = config.db_path()
-    if os.path.exists(db_path):
+    print("记录状态：" + (data.get("recording") or pause_label(config)))
+    if data.get("db_path", db_path) != db_path:
+        print("  注意：数据库路径已变更，需重启常驻进程才能切换。")
+    if os.path.exists(db_path) and not config.load_error:
         mode = oct(os.stat(db_path).st_mode & 0o777)
         try:
             store = open_store(config)
@@ -1004,6 +1063,67 @@ def cmd_doctor(_args) -> int:
     return 0
 
 
+def cmd_control(args) -> int:
+    if args.command == "settings":
+        if not _daemon_running() and not _start_daemon_background():
+            return _fail({"error": "无法启动图形会话"})
+        reply = ipc.call({"cmd": "settings"})
+        return 0 if reply.get("ok") else _fail(reply)
+    minutes = args.minutes if args.command == "pause" else 0
+    try:
+        until = pause_until(minutes)
+    except ValueError as exc:
+        return _fail({"error": str(exc)})
+    try:
+        reply = ipc.call({"cmd": "pause", "minutes": minutes})
+    except ipc.IpcNotRunning:
+        config = Config.load()
+        config.set("privacy.pause_until", until)
+        print(pause_label(config))
+        return 0
+    if not reply.get("ok"):
+        return _fail(reply)
+    print(reply["data"])
+    return 0
+
+
+def cmd_data(args) -> int:
+    if args.command == "usage":
+        cfg = Config.load()
+        if cfg.load_error:
+            raise ConfigError(cfg.load_error)
+        store = open_store(cfg)
+        try:
+            print(json.dumps(store.usage(), ensure_ascii=False, indent=2))
+        finally:
+            store.close()
+        return 0
+    from . import backup
+    if not sys.stdin.isatty():
+        return _fail({"error": "请在交互终端或设置中心输入备份口令，不从参数或管道读取"})
+    try:
+        password = getpass.getpass("备份口令：")
+        path = os.path.abspath(os.path.expanduser(args.file))
+        if args.command == "backup":
+            config = Config.load()
+            if config.load_error:
+                raise ConfigError(config.load_error)
+            if password != getpass.getpass("再次输入："):
+                return _fail({"error": "两次口令不一致"})
+            count = backup.create_backup(config.db_path(), path, password)
+            print(f"已加密备份 {count} 条记录至 {path}")
+        elif args.command == "verify":
+            count = backup.verify_backup(path, password)
+            print(f"校验通过：{count} 条记录")
+        else:
+            dest = os.path.abspath(os.path.expanduser(args.new_db))
+            count = backup.restore_backup(path, dest, password)
+            print(f"已恢复 {count} 条至 {dest}；原库未替换。切换前请退出 ClipV，修改 storage.path 后再启动。")
+    except (backup.BackupError, EOFError, KeyboardInterrupt) as exc:
+        return _fail({"error": str(exc) or "操作取消"})
+    return 0
+
+
 def cmd_version(_args) -> int:
     print(f"{__app_name__} {__version__}")
     return 0
@@ -1030,7 +1150,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_list = sub.add_parser("list", help="列出历史记录")
     p_list.add_argument("-n", "--limit", type=int, default=0, help="最多显示条数")
-    p_list.add_argument("-q", "--query", default=None, help="关键词过滤")
+    p_list.add_argument("-q", "--query", default=None, help="多个关键词，支持 app: 与 type:")
+    p_list.add_argument("--category", default="all", choices=("all", "pinned", "snippets", "image",
+                        "text", "link", "path", "color", "sql", "json"), help="类型或分组")
+    p_list.add_argument("--days", type=int, default=0, help="近 N 天，默认全部")
     p_list.add_argument("--json", action="store_true", help="以 JSON 输出")
 
     p_clear = sub.add_parser("clear", help="清空非固定历史")
@@ -1064,13 +1187,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_short = sub.add_parser("shortcut", help="全局快捷键绑定管理")
     p_short.add_argument("action", choices=["install", "remove", "edit"])
 
+    sub.add_parser("settings", help="打开设置与数据管理")
+    pause = sub.add_parser("pause", help="暂停采集，默认 15 分钟，-1 持续暂停")
+    pause.add_argument("minutes", nargs="?", type=int, default=15)
+    sub.add_parser("resume", help="恢复采集")
+    sub.add_parser("usage", help="查看当前历史库和图片用量")
+    for name, title in (("backup", "加密备份历史与图片"), ("verify", "校验备份"),
+                        ("restore", "恢复到新库，不替换原库")):
+        operation = sub.add_parser(name, help=title)
+        operation.add_argument("file", help="备份文件路径")
+        if name == "restore":
+            operation.add_argument("new_db", help="尚不存在的新数据库文件路径")
     sub.add_parser("about", help="打开关于对话框")
 
     sub.add_parser("doctor", help="环境与能力诊断")
 
     sub.add_parser("version", help="显示版本")
 
-    sub.add_parser("_ingest", help=argparse.SUPPRESS)
+    sub.add_parser("_ingest")
     return parser
 
 
@@ -1092,6 +1226,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         "doctor": cmd_doctor,
         "version": cmd_version,
         "_ingest": cmd_ingest,
+        "settings": cmd_control, "pause": cmd_control, "resume": cmd_control,
+        "usage": cmd_data, "backup": cmd_data, "restore": cmd_data, "verify": cmd_data,
     }
     try:
         return handlers[command](args)
